@@ -68,6 +68,13 @@ resource "azurerm_container_app" "mcp" {
         name  = "APPLICATIONINSIGHTS_CONNECTION_STRING"
         value = azurerm_application_insights.appi.connection_string
       }
+      # Maps the Entra group object IDs APIM puts in X-Auth-Groups onto the names
+      # documents are tagged with. Set => only these IDs are honored, so a group name
+      # sent straight to the container app (bypassing APIM) is dropped, not trusted.
+      env {
+        name  = "GROUP_MAP"
+        value = join(",", [for name, g in azuread_group.security : "${g.object_id}=${name}"])
+      }
     }
   }
 

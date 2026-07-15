@@ -1,7 +1,9 @@
 # Secure MCP + Weaviate on Azure
 
-An **MCP service** wraps a self-hosted **Weaviate** vector database and serves
-access-controlled document chunks through three endpoints:
+A service wrapping a self-hosted **Weaviate** vector database, serving
+access-controlled document chunks through **two front doors onto the same data**.
+
+**REST** — takes a pre-computed vector:
 
 | Endpoint    | Auth                                | Purpose                          | Rate limit             |
 |-------------|-------------------------------------|----------------------------------|------------------------|
@@ -9,11 +11,24 @@ access-controlled document chunks through three endpoints:
 | `/ingest`   | **Authenticated + `Ingest.Write`**  | Add docs/vectors/metadata        | per user (default 20)  |
 | `/public`   | **Unauthenticated**                 | Public-only chunks for anonymous | per IP, stricter (10)  |
 
+**MCP** (Model Context Protocol, Streamable HTTP at **`/mcp/`**) — takes text and
+embeds it for you, so an MCP client (Claude Desktop, an agent) can call it directly:
+
+| Tool                     | Auth                          | Purpose                             |
+|--------------------------|-------------------------------|-------------------------------------|
+| `search_documents`       | **Authenticated** (Entra JWT) | RBAC-filtered semantic search       |
+| `search_public_documents`| **Unauthenticated**           | Public-only chunks for anonymous    |
+
+Both surfaces resolve the caller's groups through the same code path and apply the
+same Weaviate `where` filter — the MCP tools are not a way around the REST rules.
+The tool surface is **read-only**: ingestion stays on REST behind `Ingest.Write`.
+
 Security is layered: **authentication** at the edge (Entra ID + APIM),
 **authorization context** extracted from the token by APIM, and the
-**MCP service as a pure Weaviate wrapper** that turns that context into a
+**service as a pure Weaviate wrapper** that turns that context into a
 Weaviate `where` filter. Unauthorized chunks are never returned — the filter is
-enforced *inside* Weaviate. `/public` and `/retrieve` both **fail closed**.
+enforced *inside* Weaviate. Every retrieval path **fails closed**: no
+authorization context means no results, never all results.
 
 See `../mcp-vectordb-architecture.md` for the full design rationale.
 
@@ -49,21 +64,66 @@ In `terraform/terraform.tfvars`:
 ```bash
 cp local/.env.example local/.env      # single place for local config
 make local-up                         # build + run Weaviate + MCP, auto-create schema, seed
-make verify                           # smoke test the four security checks
+make verify                           # smoke test the security checks on both surfaces
 make local-down                       # stop + delete the volume
 ```
 
-`make verify` must show:
-- `/health` → `ok`
-- `/public` → returns the **public** doc only
-- `/retrieve` with `X-Auth-Groups: Finance` → returns the **Finance** doc
-- `/retrieve` with **no** groups → returns **empty** (fail-closed)
+`make verify` must show `/health` → `ok`, then `PASS` for every check on **both**
+the REST and MCP surfaces:
+- public search → returns the **public** doc only, even with a spoofed group header
+- retrieval as `Finance` → returns the **Finance** doc
+- retrieval as `Finance` aimed at Legal's content → **never** leaks Legal
+- retrieval with **no** groups → returns **empty** (fail-closed)
 
 > **Local vs cloud auth.** Locally there is no APIM, so you set `X-Auth-Groups`
 > yourself to simulate the claim APIM would inject from a validated JWT. In
 > Azure, APIM validates the token and injects that header; the MCP service never
 > sees a raw token. Set `ENFORCE_LOCAL_INGEST_ROLE=true` in `local/.env`-driven
 > compose env to also simulate the `Ingest.Write` role gate locally.
+
+---
+
+## Groups: names vs Entra object IDs (`GROUP_MAP`)
+
+Documents are tagged with readable group **names** (`securityGroups: ["Finance"]`),
+but Entra's `groups` claim carries group **object IDs** (GUIDs) — that's what APIM
+puts in `X-Auth-Groups`. `GROUP_MAP` bridges the two:
+
+```
+GROUP_MAP="8f4a1c2e-...=Finance,9b2c3d4e-...=Legal"
+```
+
+- **Unset (local):** the header is taken at face value, so you can send `Finance`.
+- **Set (Azure, wired by terraform):** only listed object IDs are honored and are
+  translated to names. Anything else is **dropped, not trusted** — so a caller who
+  reaches the Container App directly and sends `X-Auth-Groups: Finance` gets nothing.
+
+Without a correct map in cloud, GUIDs are compared against names, match nothing, and
+**every authorized user silently gets zero results** (fail-closed, but broken).
+Terraform creates one Entra security group per `security_groups` entry in
+`terraform.tfvars` and generates the map automatically. To rehearse the cloud
+behaviour locally, set `GROUP_MAP` in your environment before `make local-up`.
+
+---
+
+## Embeddings
+
+The MCP tools take text, so the service embeds it. Configured by env
+(`local/.env` locally, terraform in Azure):
+
+| Var | Values | Notes |
+|---|---|---|
+| `EMBEDDING_PROVIDER` | `fake` (local default), `jina` | `fake` is deterministic and offline |
+| `EMBEDDING_DIM` | `1024` (default) | must match the model **and** existing data |
+| `JINA_API_KEY` | — | required only for `jina` |
+
+> **`fake` is a plumbing stand-in, not a semantic embedder** — dimension-correct and
+> deterministic so the stack and tests run with no key and no network, but similar text
+> is *not* nearby in its space. Use `jina` for real retrieval quality.
+>
+> **A Weaviate collection has one vector dimensionality.** Changing `EMBEDDING_DIM` (or
+> switching to a model with a different width) against an existing volume fails with
+> `vector lengths don't match`. Run `make local-down` (deletes the volume) and re-seed.
 
 ---
 
@@ -86,10 +146,17 @@ make test                                        # installs tests/requirements.t
   `terraform output -raw apim_gateway_url`. Any test whose required token is
   blank **skips** with a clear reason rather than failing.
 
-Covers: health, `/public` returns public-only (and ignores a spoofed auth
-header), `/retrieve` returns the right department's doc, cross-group isolation
-(a Finance-scoped query at Legal's vector never leaks Legal), the no-groups
-fail-closed case, and an ingest → retrieve round trip (local only).
+Covers, on **both** the REST and MCP surfaces: `/public` returns public-only (and
+ignores a spoofed auth header), retrieval returns the right department's doc,
+cross-group isolation (a Finance-scoped query aimed at Legal's own content never
+leaks Legal), and the no-groups fail-closed case. Plus: health, an ingest →
+retrieve round trip, that `/ingest` rejects a wrong-length vector instead of
+reporting success, that MCP tools are discoverable and don't expose the injected
+`ctx` in their schema, and the `GROUP_MAP` resolution rules.
+
+`tests/test_auth.py` runs in-process rather than against the container — it's the
+only place the **cloud** group path can be covered, since local mode has no APIM
+and therefore never sees the Entra GUIDs a real token carries.
 
 ---
 
@@ -106,12 +173,21 @@ make deploy               # terraform apply -auto-approve — creates everything
 - `make deploy` also builds and pushes the MCP image into ACR via `az acr build`
   (uses your logged-in `az` session), then deploys the Container App.
 
-### Two manual post-deploy steps
-1. **Assign the `Ingest.Write` app role.** Terraform *creates* the role but does
-   not decide who holds it. In the Entra portal → **Enterprise applications** →
-   `${prefix}-api` → **Users and groups**, assign `Ingest.Write` to the users or
-   service principals allowed to ingest (or do it via Microsoft Graph).
-2. **Retrieve secrets when needed:**
+### Manual post-deploy steps
+Terraform creates the groups and the role but deliberately does **not** decide who
+holds them — membership is an Entra operation, not something this service exposes.
+
+1. **Put users in the security groups.** Terraform creates `${prefix}-Finance` and
+   `${prefix}-Legal` (from `security_groups` in `terraform.tfvars`). Add users in the
+   Entra portal → **Groups**, or via Microsoft Graph / `azuread_group_member`. A user
+   in no group retrieves nothing. Confirm the wiring with:
+   ```bash
+   cd terraform && terraform output security_group_ids   # name => object ID
+   ```
+2. **Assign the `Ingest.Write` app role.** In the Entra portal → **Enterprise
+   applications** → `${prefix}-api` → **Users and groups**, assign `Ingest.Write` to
+   the users or service principals allowed to ingest (or do it via Microsoft Graph).
+3. **Retrieve secrets when needed:**
    ```bash
    cd terraform
    terraform output -raw weaviate_api_key      # Weaviate API key
@@ -163,6 +239,10 @@ Inline `💰` comments in `terraform.tfvars` mark each cost driver. The
 mcp-weaviate/
 ├── Makefile                 # local-up / local-down / verify | init / plan / deploy / destroy
 ├── local/                   # docker-compose local stack + .env (single local config)
-├── mcp/                     # FastAPI MCP service (Dockerfile, app/)
+├── mcp/                     # the service (Dockerfile, app/)
+│   └── app/  main.py        # FastAPI: REST endpoints + mounts the MCP app at /mcp
+│              mcp_server.py # MCP tools (search_documents, search_public_documents)
+│              auth.py       # X-Auth-Groups -> group names (GROUP_MAP); shared by both
+│              embedding.py  # jina | fake providers
 └── terraform/               # Azure IaC; terraform.tfvars = single Azure config
 ```

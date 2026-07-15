@@ -3,3 +3,5 @@ uvicorn[standard]==0.32.*
 weaviate-client>=4.9,<5
 pydantic>=2,<3
 requests==2.32.*
+# Prerelease: the 2.x server API (MCPServer, ctx.headers) differs from 1.x FastMCP.
+mcp==2.0.0b1

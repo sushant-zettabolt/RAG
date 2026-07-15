@@ -29,18 +29,11 @@ local-logs:
 seed:
 	cd local && docker compose exec -T mcp python seed.py
 
+# Vectors are EMBEDDING_DIM long, so they're generated rather than inlined as curl
+# payloads. Runs inside the mcp container to reuse its deps and env.
 verify:
 	@echo "health:" && curl -sf http://localhost:8090/health && echo
-	@echo "public (should return the public doc):" && \
-	  curl -sf -XPOST http://localhost:8090/public -H 'content-type: application/json' \
-	  -d '{"vector":[0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1],"k":3}' && echo
-	@echo "retrieve as Finance (should return the finance doc):" && \
-	  curl -sf -XPOST http://localhost:8090/retrieve -H 'content-type: application/json' \
-	  -H 'X-Auth-Groups: Finance' \
-	  -d '{"vector":[0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2],"k":3}' && echo
-	@echo "retrieve with no groups (should return empty — fail closed):" && \
-	  curl -sf -XPOST http://localhost:8090/retrieve -H 'content-type: application/json' \
-	  -d '{"vector":[0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2],"k":3}' && echo
+	@cd local && docker compose exec -T mcp python verify.py
 
 test:
 	pip install -q -r tests/requirements.txt

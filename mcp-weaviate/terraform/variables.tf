@@ -31,6 +31,12 @@ variable "private_networking" {
   type    = bool
   default = false
 }
+# Logical group names that documents carry in securityGroups. One Entra security group
+# is created per name, and GROUP_MAP maps its object ID back to the name.
+variable "security_groups" {
+  type    = list(string)
+  default = ["Finance", "Legal"]
+}
 variable "enable_front_door" {
   type    = bool
   default = false

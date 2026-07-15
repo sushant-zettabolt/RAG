@@ -26,6 +26,15 @@ services:
       WEAVIATE_GRPC_PORT: "50051"
       WEAVIATE_API_KEY: ${WEAVIATE_API_KEY}
       ENFORCE_LOCAL_INGEST_ROLE: "false"
+      # Local default needs no Jina key or network. Set jina + JINA_API_KEY to use
+      # real embeddings; EMBEDDING_DIM must then match the model's output.
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-fake}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-1024}
+      JINA_API_KEY: ${JINA_API_KEY:-}
+      # Unset locally: X-Auth-Groups already carries group names. Set to
+      # "<guid>=Name,..." to rehearse the cloud mapping, where APIM injects Entra
+      # group object IDs instead. Terraform sets this in Azure.
+      GROUP_MAP: ${GROUP_MAP:-}
 
 volumes:
   weaviate_data:

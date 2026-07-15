@@ -1,8 +1,14 @@
 import os
+import sys
+
 import yaml
 import pytest
 
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.yaml")
+
+# test_auth.py imports the service's group resolver directly — it's pure logic over env
+# vars, so it's tested in-process rather than against the running container.
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "mcp", "app"))
 
 
 @pytest.fixture(scope="session")

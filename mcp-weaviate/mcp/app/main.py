@@ -1,23 +1,40 @@
 import os
+from contextlib import asynccontextmanager
 from typing import Optional
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 from weaviate.classes.query import Filter
 from weaviate_client import connect_with_retry, ensure_schema, COLLECTION
+from auth import group_map, resolve_groups
+import mcp_server
 
-app = FastAPI(title="MCP Weaviate Retrieval Service")
 _client = None
 
-@app.on_event("startup")
-def _startup():
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
     global _client
+    group_map()  # fail fast on a malformed GROUP_MAP instead of 500ing every request
     _client = connect_with_retry()
     ensure_schema(_client)
-
-@app.on_event("shutdown")
-def _shutdown():
+    # Mounting the MCP app bypasses its own lifespan, so its session manager must be
+    # entered here or the first /mcp request raises "Task group is not initialized".
+    async with mcp_server.mcp.session_manager.run():
+        yield
     if _client:
         _client.close()
+
+
+app = FastAPI(title="MCP Weaviate Retrieval Service", lifespan=_lifespan)
+
+mcp_server.set_client_provider(lambda: _client)
+app.mount(
+    "/mcp",
+    mcp_server.mcp.streamable_http_app(
+        streamable_http_path="/",
+        transport_security=mcp_server.transport_security(),
+    ),
+)
 
 class RetrieveReq(BaseModel):
     vector: list[float]
@@ -41,8 +58,10 @@ def health():
 
 @app.post("/retrieve")
 def retrieve(req: RetrieveReq, x_auth_groups: Optional[str] = Header(default="")):
-    # In cloud, APIM validates the JWT and injects X-Auth-Groups. Locally you set it yourself.
-    groups = [g.strip() for g in (x_auth_groups or "").split(",") if g.strip()]
+    # In cloud, APIM validates the JWT and injects X-Auth-Groups as Entra group GUIDs,
+    # which GROUP_MAP turns into the names documents are tagged with. Locally there is no
+    # APIM and no map, so you set the names yourself.
+    groups = resolve_groups(x_auth_groups)
     if not groups:
         return {"chunks": []}  # FAIL CLOSED: no authorization context => nothing
     coll = _client.collections.get(COLLECTION)
@@ -83,4 +102,12 @@ def ingest(req: IngestReq, x_ingest_role: Optional[str] = Header(default="")):
                 },
                 vector=it.vector,
             )
+    # The batch collects per-object errors instead of raising, so without this a
+    # fully-failed insert (e.g. wrong vector length) still reports success.
+    failed = coll.batch.failed_objects
+    if failed:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{len(failed)} of {len(req.items)} objects failed: {failed[0].message}",
+        )
     return {"ingested": len(req.items)}
