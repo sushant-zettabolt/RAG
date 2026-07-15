@@ -1,0 +1,50 @@
+# ---------------------------------------------------------------------------
+# ONE PLACE for all Azure configuration. Edit values here only.
+# Cost notes are indicative ballparks (early-2026, USD) — verify for your region.
+# ---------------------------------------------------------------------------
+prefix   = "mcpwv"        # 3-10 lowercase alnum; used in all resource names
+location = "centralindia" # your Azure region (INR billing in India)
+tags     = { project = "mcp-weaviate", env = "devtest" }
+
+# --- Networking ---
+vnet_cidr            = "10.40.0.0/16"
+subnet_aca_cidr      = "10.40.2.0/23" # Container Apps needs /23+
+subnet_weaviate_cidr = "10.40.4.0/24"
+subnet_pep_cidr      = "10.40.5.0/24"
+weaviate_private_ip  = "10.40.4.10" # static; MCP connects here
+
+# --- Weaviate VM + volume ---  💰 VM runs 24/7; disk billed by size
+weaviate_vm_size = "Standard_D2s_v5" # dev: "Standard_B2s". 💰 D2s_v5 ~$70-100/mo, B2s ~$30/mo
+weaviate_disk_gb = 128               # 💰 Premium SSD P10 128GB ~$20/mo (by provisioned size)
+weaviate_image   = "cr.weaviate.io/semitechnologies/weaviate:1.27.0"
+
+# --- MCP compute ---  💰 consumption; scale-to-zero possible in dev
+mcp_min_replicas = 1 # set 0 in dev to cut idle cost
+mcp_max_replicas = 10
+mcp_image_tag    = "v1"
+
+# --- API Management ---  💰 BIGGEST fixed cost
+apim_sku             = "Developer_1" # 💰 ~$50/mo, NO SLA. Prod: "Premium_1" ~$2,800+/mo
+apim_publisher_name  = "MCP-Weaviate"
+apim_publisher_email = "you@example.com" # << CHANGE
+
+# --- Per-endpoint rate limits (calls per 60s) ---
+rate_limit_retrieve = 100 # authenticated, per user
+rate_limit_ingest   = 20  # authenticated + Ingest.Write, per user
+rate_limit_public   = 10  # UNAUTHENTICATED, per IP (stricter)
+
+# --- Network posture toggle ---
+# false (default) = dev/test: APIM Developer + MCP externally reachable so a single
+#                   `terraform apply` works out of the box. Weaviate stays PRIVATE.
+# true            = prod: internal-only MCP; REQUIRES apim_sku Premium_1 (VNet injection).
+private_networking = false
+
+# --- Optional extras ---  💰
+enable_front_door          = false # 💰 Standard ~$35/mo + usage
+enable_kv_private_endpoint = false # 💰 ~$8/mo (PE + DNS zone)
+log_retention_days         = 30    # 💰 controls Log Analytics ingestion cost
+
+# --- Cost guardrail (budget + email alerts) ---  💰 free
+budget_amount         = 300                    # your monthly ceiling in billing currency
+budget_start_date     = "2026-07-01T00:00:00Z" # first of a month, RFC3339
+budget_contact_emails = ["you@example.com"]    # << CHANGE

@@ -1,0 +1,27 @@
+#cloud-config
+package_update: true
+packages:
+  - docker.io
+runcmd:
+  - |
+    set -e
+    DISK=/dev/disk/azure/scsi1/lun0
+    for i in $(seq 1 30); do [ -e "$DISK" ] && break; sleep 5; done
+    if ! blkid "$DISK"; then mkfs.ext4 -F "$DISK"; fi
+    mkdir -p /mnt/weaviate
+    mount "$DISK" /mnt/weaviate
+    echo "$DISK /mnt/weaviate ext4 defaults,nofail 0 2" >> /etc/fstab
+    systemctl enable --now docker
+    docker run -d --restart always --name weaviate \
+      -p 8080:8080 -p 50051:50051 \
+      -v /mnt/weaviate:/var/lib/weaviate \
+      -e PERSISTENCE_DATA_PATH=/var/lib/weaviate \
+      -e DEFAULT_VECTORIZER_MODULE=none \
+      -e AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=false \
+      -e AUTHENTICATION_APIKEY_ENABLED=true \
+      -e AUTHENTICATION_APIKEY_ALLOWED_KEYS=${weaviate_key} \
+      -e AUTHENTICATION_APIKEY_USERS=mcp@internal \
+      -e AUTHORIZATION_ADMINLIST_ENABLED=true \
+      -e AUTHORIZATION_ADMINLIST_USERS=mcp@internal \
+      -e CLUSTER_HOSTNAME=node1 \
+      ${weaviate_image}

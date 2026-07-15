@@ -1,0 +1,15 @@
+# Local secrets / config
+local/.env
+tests/config.yaml
+
+# Terraform
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/*.tfplan
+terraform/crash.log
+# Keep terraform/.terraform.lock.hcl checked in for reproducible provider versions.
+
+# Python
+__pycache__/
+*.pyc

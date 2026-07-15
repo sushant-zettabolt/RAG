@@ -1,0 +1,29 @@
+# ---------------------------------------------------------------------------
+# ONE PLACE to switch what the test suite targets. Edit `active` to flip
+# between the local docker-compose stack and a deployed Azure environment.
+# Nothing else in tests/ needs to change.
+# ---------------------------------------------------------------------------
+active: local   # local | prod
+
+local:
+  base_url: http://localhost:8090
+  # Locally there is no APIM in front of MCP, so tests set X-Auth-Groups
+  # directly to simulate the claim APIM would otherwise inject from a
+  # validated Entra JWT. auth_mode "header" tells the tests to do this.
+  auth_mode: header
+  finance_groups: "Finance"
+  legal_groups: "Legal"
+  # Only used if local/.env sets ENFORCE_LOCAL_INGEST_ROLE=true.
+  ingest_role_header: "Ingest.Write"
+
+prod:
+  # `terraform output -raw apim_gateway_url` after `make deploy`.
+  base_url: "https://CHANGE-ME.azure-api.net"
+  # In prod, APIM validates a real Entra JWT and derives groups/roles from it —
+  # tests can't fabricate X-Auth-Groups; they must present real bearer tokens
+  # for users/service principals with the right group/role membership.
+  auth_mode: bearer
+  bearer_token_finance: ""   # JWT for a user in the "Finance" Entra group
+  bearer_token_legal: ""     # JWT for a user in the "Legal" Entra group
+  bearer_token_no_groups: "" # JWT for a user in no relevant group (fail-closed check)
+  bearer_token_ingest: ""    # JWT for a principal with the Ingest.Write app role

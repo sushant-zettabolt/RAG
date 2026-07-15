@@ -1,0 +1,20 @@
+<policies>
+  <inbound>
+    <base />
+    <rate-limit-by-key calls="${calls}" renewal-period="60"
+        counter-key="@(context.Request.IpAddress)" />
+    <validate-jwt header-name="Authorization" failed-validation-httpcode="401"
+        output-token-variable-name="jwt">
+      <openid-config url="https://login.microsoftonline.com/${tenant_id}/v2.0/.well-known/openid-configuration" />
+      <audiences><audience>api://${api_app_id}</audience></audiences>
+      <issuers><issuer>https://sts.windows.net/${tenant_id}/</issuer></issuers>
+    </validate-jwt>
+    <set-header name="X-Auth-Groups" exists-action="override">
+      <value>@{ var jwt=(Jwt)context.Variables["jwt"];
+        return jwt.Claims.ContainsKey("groups") ? string.Join(",", jwt.Claims["groups"]) : ""; }</value>
+    </set-header>
+    <set-header name="Authorization" exists-action="delete" />
+  </inbound>
+  <backend><base /></backend>
+  <outbound><base /></outbound>
+</policies>
