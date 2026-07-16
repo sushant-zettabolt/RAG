@@ -1,0 +1,19 @@
+<!-- Anonymous MCP transport (/mcp-public/). Reaches a server that only carries
+     search_public_documents, so there is no authorized tool to widen into. -->
+<policies>
+  <inbound>
+    <base />
+    <!-- UNAUTHENTICATED. Stricter per-IP limit plus a daily ceiling. -->
+    <rate-limit-by-key calls="${calls}" renewal-period="60" counter-key="@(context.Request.IpAddress)" />
+    <quota-by-key calls="500" renewal-period="86400" counter-key="@(context.Request.IpAddress)" />
+    <!-- Strip anything a client might spoof. The public server ignores these anyway;
+         deleting them means it never has to be trusted to. -->
+    <set-header name="Authorization" exists-action="delete" />
+    <set-header name="X-Auth-Groups" exists-action="delete" />
+  </inbound>
+  <backend>
+    <!-- MCP Streamable HTTP answers GET with an SSE stream; buffering it would hang. -->
+    <forward-request buffer-response="false" />
+  </backend>
+  <outbound><base /></outbound>
+</policies>

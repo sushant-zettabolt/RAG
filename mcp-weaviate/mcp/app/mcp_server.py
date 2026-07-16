@@ -1,16 +1,30 @@
+"""The MCP surface — the only way in from the internet, apart from REST /ingest.
+
+Two servers, not one. APIM validates a JWT on /mcp/ and injects X-Auth-Groups; it
+routes /mcp-public/ anonymously and strips that header. Splitting them means the
+anonymous transport does not carry search_documents at all: an unauthenticated
+caller cannot call it, and never even sees it in tools/list. The fail-closed check
+inside the tool stays as a second line of defence, not the only one.
+"""
 import os
-from typing import Callable
+from typing import Annotated, Callable
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import Field
 from weaviate.classes.query import Filter
 
 from auth import resolve_groups
 from embedding import TASK_QUERY, embed_one
 from weaviate_client import COLLECTION
 
-mcp = MCPServer("weaviate-retrieval")
+mcp = MCPServer("weaviate-retrieval")  # authenticated: mounted at /mcp
+mcp_public = MCPServer("weaviate-retrieval-public")  # anonymous: mounted at /mcp-public
+
+# Bounded so a client can't turn one call into a whole-collection scan. Advertised in
+# the tool schema, so a model sees the ceiling rather than discovering it as an error.
+TopK = Annotated[int, Field(ge=1, le=50)]
 
 _get_client: Callable = lambda: None
 
@@ -31,14 +45,24 @@ def transport_security() -> TransportSecuritySettings:
 
 
 def _groups(ctx: Context) -> list[str]:
-    # Same resolution as REST /retrieve — the two front doors must agree on who the
-    # caller is, or the MCP surface becomes a way around the REST rules.
+    # X-Auth-Groups is injected by APIM from a validated token and carries Entra group
+    # object IDs; resolve_groups maps them to the names documents are tagged with and
+    # drops anything unmapped.
     headers = ctx.headers or {}
     return resolve_groups(headers.get("x-auth-groups", ""))
 
 
-@mcp.tool()
-def search_documents(query: str, ctx: Context, k: int = 5) -> list[dict]:
+def _search(query: str, filters, properties: list[str], k: int) -> list[dict]:
+    res = _get_client().collections.get(COLLECTION).query.near_vector(
+        near_vector=embed_one(query, TASK_QUERY),
+        limit=k,
+        filters=filters,
+        return_properties=properties,
+    )
+    return [dict(o.properties) for o in res.objects]
+
+
+def search_documents(query: str, ctx: Context, k: TopK = 5) -> list[dict]:
     """Search internal document chunks the caller is authorized to read.
 
     Use this when answering a question that depends on internal company documents
@@ -48,28 +72,31 @@ def search_documents(query: str, ctx: Context, k: int = 5) -> list[dict]:
     groups = _groups(ctx)
     if not groups:
         return []  # FAIL CLOSED: no authorization context => nothing
-    coll = _get_client().collections.get(COLLECTION)
-    res = coll.query.near_vector(
-        near_vector=embed_one(query, TASK_QUERY),
-        limit=k,
-        filters=Filter.by_property("securityGroups").contains_any(groups),
-        return_properties=["content", "department", "projects", "sensitivityLabel"],
+    return _search(
+        query,
+        Filter.by_property("securityGroups").contains_any(groups),
+        ["content", "department", "projects", "sensitivityLabel"],
+        k,
     )
-    return [dict(o.properties) for o in res.objects]
 
 
-@mcp.tool()
-def search_public_documents(query: str, k: int = 5) -> list[dict]:
+def search_public_documents(query: str, k: TopK = 5) -> list[dict]:
     """Search only publicly-readable document chunks.
 
     Use this for questions that need no authorization context, or when the caller is
     anonymous. Never returns internal content, regardless of who is asking.
     """
-    coll = _get_client().collections.get(COLLECTION)
-    res = coll.query.near_vector(
-        near_vector=embed_one(query, TASK_QUERY),
-        limit=k,
-        filters=Filter.by_property("isPublic").equal(True),  # hard-coded, fail closed
-        return_properties=["content", "department"],
+    # Takes no Context: there is no header this tool could be widened by.
+    return _search(
+        query,
+        Filter.by_property("isPublic").equal(True),  # hard-coded, fail closed
+        ["content", "department"],
+        k,
     )
-    return [dict(o.properties) for o in res.objects]
+
+
+# Registered explicitly rather than by decorator so the one security-critical fact —
+# which tools each transport exposes — is visible in a single place.
+mcp.tool()(search_documents)
+mcp.tool()(search_public_documents)
+mcp_public.tool()(search_public_documents)

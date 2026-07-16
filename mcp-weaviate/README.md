@@ -1,34 +1,43 @@
 # Secure MCP + Weaviate on Azure
 
 A service wrapping a self-hosted **Weaviate** vector database, serving
-access-controlled document chunks through **two front doors onto the same data**.
+access-controlled document chunks. **Reading is MCP-only** (Model Context Protocol,
+Streamable HTTP): every read from the internet goes through one of two MCP
+transports, so the RBAC filter lives in exactly one place. Writing is the single
+exception — ingest is REST, because it takes pre-computed vectors.
 
-**REST** — takes a pre-computed vector:
+**MCP** — takes text and embeds it for you, so an MCP client (Claude Desktop, an
+agent) can point straight at it:
 
-| Endpoint    | Auth                                | Purpose                          | Rate limit             |
-|-------------|-------------------------------------|----------------------------------|------------------------|
-| `/retrieve` | **Authenticated** (Entra JWT)       | RBAC-filtered chunk retrieval    | per user (default 100) |
-| `/ingest`   | **Authenticated + `Ingest.Write`**  | Add docs/vectors/metadata        | per user (default 20)  |
-| `/public`   | **Unauthenticated**                 | Public-only chunks for anonymous | per IP, stricter (10)  |
+| Transport       | Auth                          | Tools exposed                                | Rate limit             |
+|-----------------|-------------------------------|----------------------------------------------|------------------------|
+| **`/mcp/`**       | **Authenticated** (Entra JWT) | `search_documents`, `search_public_documents` | per user (default 100) |
+| **`/mcp-public/`**| **Unauthenticated**           | `search_public_documents` only                | per IP, stricter (10)  |
 
-**MCP** (Model Context Protocol, Streamable HTTP at **`/mcp/`**) — takes text and
-embeds it for you, so an MCP client (Claude Desktop, an agent) can call it directly:
+Two servers rather than one endpoint with a permission check: the anonymous
+transport does not *carry* `search_documents`, so an unauthenticated caller can't
+invoke it and never sees it in `tools/list`. The fail-closed check inside the tool
+is the second line of defence, not the only one.
 
-| Tool                     | Auth                          | Purpose                             |
-|--------------------------|-------------------------------|-------------------------------------|
-| `search_documents`       | **Authenticated** (Entra JWT) | RBAC-filtered semantic search       |
-| `search_public_documents`| **Unauthenticated**           | Public-only chunks for anonymous    |
+**REST** — the one non-MCP door:
 
-Both surfaces resolve the caller's groups through the same code path and apply the
-same Weaviate `where` filter — the MCP tools are not a way around the REST rules.
-The tool surface is **read-only**: ingestion stays on REST behind `Ingest.Write`.
+| Endpoint  | Auth                               | Purpose                   | Rate limit            |
+|-----------|------------------------------------|---------------------------|-----------------------|
+| `/ingest` | **Authenticated + `Ingest.Write`** | Add docs/vectors/metadata | per user (default 20) |
+| `/health` | internal probe                     | liveness (not routed by APIM) | —                 |
+
+Ingested vectors must come from the same model and width the MCP tools query with
+(`EMBEDDING_*`), or retrieval returns noise. `/ingest` enforces the width; matching
+the *model* is the caller's responsibility.
 
 Security is layered: **authentication** at the edge (Entra ID + APIM),
 **authorization context** extracted from the token by APIM, and the
 **service as a pure Weaviate wrapper** that turns that context into a
 Weaviate `where` filter. Unauthorized chunks are never returned — the filter is
 enforced *inside* Weaviate. Every retrieval path **fails closed**: no
-authorization context means no results, never all results.
+authorization context means no results, never all results. In Azure the Container
+App accepts traffic **only from APIM's IP**, so the token check can't be skipped by
+calling the container directly.
 
 See `../mcp-vectordb-architecture.md` for the full design rationale.
 
@@ -45,10 +54,12 @@ See `../mcp-vectordb-architecture.md` for the full design rationale.
 
 | Scope | File | What to edit |
 |-------|------|--------------|
-| **Local** | `local/.env` | `WEAVIATE_API_KEY` (copy from `local/.env.example`) |
+| **Local** | `local/.env` | `WEAVIATE_API_KEY`, embedding vars (copy from `local/.env.example`) |
 | **Azure** | `terraform/terraform.tfvars` | everything Azure — region, sizes, rate limits, emails, budget |
 
-Do not scatter config anywhere else.
+Do not scatter config anywhere else. The **one** exception is secrets, which must
+never enter a committed file: `local/.env` is gitignored, and the Jina key reaches
+Azure via `export TF_VAR_jina_api_key=...` → Key Vault (see **Embeddings**).
 
 ### Placeholders you MUST change before deploying to Azure
 In `terraform/terraform.tfvars`:
@@ -64,16 +75,18 @@ In `terraform/terraform.tfvars`:
 ```bash
 cp local/.env.example local/.env      # single place for local config
 make local-up                         # build + run Weaviate + MCP, auto-create schema, seed
-make verify                           # smoke test the security checks on both surfaces
+make verify                           # smoke test the security checks on both MCP transports
 make local-down                       # stop + delete the volume
 ```
 
-`make verify` must show `/health` → `ok`, then `PASS` for every check on **both**
-the REST and MCP surfaces:
-- public search → returns the **public** doc only, even with a spoofed group header
-- retrieval as `Finance` → returns the **Finance** doc
-- retrieval as `Finance` aimed at Legal's content → **never** leaks Legal
-- retrieval with **no** groups → returns **empty** (fail-closed)
+`make verify` must show `/health` → `ok`, then `PASS` for all 10 checks, which drive
+the real MCP protocol client against both transports:
+- `/retrieve` and `/public` are **gone** (404) — retrieval has no REST path
+- `/mcp/` as `Finance` → returns the **Finance** doc
+- `/mcp/` as `Finance` aimed at Legal's content → **never** leaks Legal
+- `/mcp/` with **no** groups → returns **empty** (fail-closed)
+- `search_public_documents` → public only, even with a spoofed group header
+- `/mcp-public/` → exposes **only** the public tool, and **refuses** `search_documents`
 
 > **Local vs cloud auth.** Locally there is no APIM, so you set `X-Auth-Groups`
 > yourself to simulate the claim APIM would inject from a validated JWT. In
@@ -109,13 +122,28 @@ behaviour locally, set `GROUP_MAP` in your environment before `make local-up`.
 ## Embeddings
 
 The MCP tools take text, so the service embeds it. Configured by env
-(`local/.env` locally, terraform in Azure):
+(`local/.env` locally; `terraform.tfvars` → container env in Azure):
 
 | Var | Values | Notes |
 |---|---|---|
-| `EMBEDDING_PROVIDER` | `fake` (local default), `jina` | `fake` is deterministic and offline |
+| `EMBEDDING_PROVIDER` | `fake` (local default), `jina` (Azure default) | `fake` is deterministic and offline |
+| `EMBEDDING_MODEL` | `jina-embeddings-v3` | ignored by `fake` |
 | `EMBEDDING_DIM` | `1024` (default) | must match the model **and** existing data |
 | `JINA_API_KEY` | — | required only for `jina` |
+
+The service **refuses to start** if the config can't embed (`jina` with no key, an
+unknown provider, a non-numeric dim) — a missing key must fail the boot, not the
+first search, or a broken revision goes live looking healthy.
+
+In Azure the key comes from Key Vault. It is **not** in `terraform.tfvars` — that
+file is committed. Export it instead, and terraform stores it as a secret:
+
+```bash
+export TF_VAR_jina_api_key='jina_...'
+make deploy
+```
+
+`terraform plan` fails fast if `embedding_provider = "jina"` and no key is set.
 
 > **`fake` is a plumbing stand-in, not a semantic embedder** — dimension-correct and
 > deterministic so the stack and tests run with no key and no network, but similar text
@@ -146,13 +174,15 @@ make test                                        # installs tests/requirements.t
   `terraform output -raw apim_gateway_url`. Any test whose required token is
   blank **skips** with a clear reason rather than failing.
 
-Covers, on **both** the REST and MCP surfaces: `/public` returns public-only (and
-ignores a spoofed auth header), retrieval returns the right department's doc,
+Covers the MCP surface (the whole read path): the right department's doc comes back,
 cross-group isolation (a Finance-scoped query aimed at Legal's own content never
-leaks Legal), and the no-groups fail-closed case. Plus: health, an ingest →
-retrieve round trip, that `/ingest` rejects a wrong-length vector instead of
-reporting success, that MCP tools are discoverable and don't expose the injected
-`ctx` in their schema, and the `GROUP_MAP` resolution rules.
+leaks Legal), the no-groups fail-closed case, `search_public_documents` ignoring a
+spoofed auth header, and the anonymous transport exposing *only* the public tool and
+refusing `search_documents`. Plus: health, that `/retrieve` and `/public` stay **404**
+(retrieval must not regrow a REST path), an ingest → MCP-search round trip, that
+`/ingest` rejects a wrong-length vector instead of reporting success, that `k` is
+bounded in the schema and out-of-range values are rejected, that tools don't expose
+the injected `ctx`, and the `GROUP_MAP` resolution rules.
 
 `tests/test_auth.py` runs in-process rather than against the container — it's the
 only place the **cloud** group path can be covered, since local mode has no APIM
@@ -205,13 +235,19 @@ make destroy              # terraform destroy -auto-approve
 
 `terraform.tfvars` → `private_networking`:
 
-- **`false` (default, dev/test):** APIM `Developer_1` + MCP externally reachable,
-  so a single `terraform apply` works out of the box. **Weaviate stays private**
-  in both profiles.
-- **`true` (prod):** internal-only MCP. **Requires `apim_sku = "Premium_1"`** so
-  APIM can VNet-inject and reach the internal MCP. Also consider enabling
-  `enable_kv_private_endpoint` and Front Door Premium (managed WAF) in front of
-  the public endpoint.
+- **`false` (default, dev/test):** APIM `Developer_1`; the Container App has public
+  ingress but is **IP-restricted to APIM's gateway IP**, so APIM is still the only
+  way in and the JWT check can't be bypassed. **Weaviate stays private** in both
+  profiles. A single `terraform apply` works out of the box.
+- **`true` (prod):** internal-only MCP — the ingress isn't public at all, so no IP
+  allow-list is needed. **Requires `apim_sku = "Premium_1"`** so APIM can VNet-inject
+  and reach the internal MCP. Also consider enabling `enable_kv_private_endpoint` and
+  Front Door Premium (managed WAF) in front of the public endpoint.
+
+> The IP allow-list makes `false` a defensible dev/test posture rather than an open
+> door, but it is a firewall rule, not a network boundary: it depends on APIM's public
+> IP staying stable, and it's rebuilt if that IP changes. `true` is still the prod
+> answer — the trade is purely cost (see below).
 
 ---
 
@@ -240,9 +276,9 @@ mcp-weaviate/
 ├── Makefile                 # local-up / local-down / verify | init / plan / deploy / destroy
 ├── local/                   # docker-compose local stack + .env (single local config)
 ├── mcp/                     # the service (Dockerfile, app/)
-│   └── app/  main.py        # FastAPI: REST endpoints + mounts the MCP app at /mcp
-│              mcp_server.py # MCP tools (search_documents, search_public_documents)
-│              auth.py       # X-Auth-Groups -> group names (GROUP_MAP); shared by both
-│              embedding.py  # jina | fake providers
+│   └── app/  main.py        # mounts /mcp + /mcp-public, serves REST /ingest + /health
+│              mcp_server.py # the two MCP servers and their tools
+│              auth.py       # X-Auth-Groups -> group names (GROUP_MAP)
+│              embedding.py  # jina | fake providers, startup validation
 └── terraform/               # Azure IaC; terraform.tfvars = single Azure config
 ```

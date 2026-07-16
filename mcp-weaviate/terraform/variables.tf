@@ -19,6 +19,33 @@ variable "mcp_min_replicas" { type = number }
 variable "mcp_max_replicas" { type = number }
 variable "mcp_image_tag" { type = string }
 
+# --- Embeddings ---
+# The MCP tools embed the caller's query, so the service needs a provider in Azure
+# too. Ingested vectors must come from the same model and width or retrieval is noise.
+variable "embedding_provider" {
+  type    = string
+  default = "jina"
+  validation {
+    condition     = contains(["jina", "fake"], var.embedding_provider)
+    error_message = "embedding_provider must be \"jina\" or \"fake\"."
+  }
+}
+variable "embedding_model" {
+  type    = string
+  default = "jina-embeddings-v3"
+}
+variable "embedding_dim" {
+  type    = number
+  default = 1024
+}
+# Never put this in terraform.tfvars — that file is committed. Pass it as
+# TF_VAR_jina_api_key, or leave empty when embedding_provider = "fake".
+variable "jina_api_key" {
+  type      = string
+  default   = ""
+  sensitive = true
+}
+
 variable "apim_sku" { type = string }
 variable "apim_publisher_name" { type = string }
 variable "apim_publisher_email" { type = string }

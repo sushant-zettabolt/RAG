@@ -16,12 +16,21 @@ def get_client():
 def connect_with_retry(attempts=30, delay=2):
     last = None
     for _ in range(attempts):
+        c = None
         try:
             c = get_client()
             if c.is_ready():
                 return c
+            # Connected but not ready yet: close before retrying, or each of the
+            # remaining attempts strands another live connection.
+            c.close()
         except Exception as e:
             last = e
+            if c:
+                try:
+                    c.close()
+                except Exception:
+                    pass
         time.sleep(delay)
     raise RuntimeError(f"Weaviate not reachable: {last}")
 

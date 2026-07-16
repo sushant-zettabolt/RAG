@@ -30,10 +30,36 @@ resource "azurerm_container_app" "mcp" {
     key_vault_secret_id = azurerm_key_vault_secret.weaviate_key.versionless_id
   }
 
+  dynamic "secret" {
+    for_each = var.jina_api_key == "" ? [] : [1]
+    content {
+      name                = "jina-key"
+      identity            = azurerm_user_assigned_identity.mcp.id
+      key_vault_secret_id = azurerm_key_vault_secret.jina_key[0].versionless_id
+    }
+  }
+
   ingress {
     external_enabled = !var.private_networking
     target_port      = 8090
     transport        = "http"
+
+    # Without this the container app is on the public internet and APIM — which
+    # validates the JWT and derives X-Auth-Groups — can simply be skipped. Group
+    # object IDs are not secrets (terraform output prints them), so GROUP_MAP alone
+    # would not stop a direct caller from asserting one. An Allow list denies
+    # everything else, so APIM becomes the only way in.
+    # Not needed when private_networking = true: ingress is internal already.
+    dynamic "ip_security_restriction" {
+      for_each = var.private_networking ? [] : azurerm_api_management.apim.public_ip_addresses
+      content {
+        name             = "allow-apim-${ip_security_restriction.key}"
+        action           = "Allow"
+        ip_address_range = "${ip_security_restriction.value}/32"
+        description      = "APIM gateway is the only permitted caller"
+      }
+    }
+
     traffic_weight {
       percentage      = 100
       latest_revision = true
@@ -75,6 +101,35 @@ resource "azurerm_container_app" "mcp" {
         name  = "GROUP_MAP"
         value = join(",", [for name, g in azuread_group.security : "${g.object_id}=${name}"])
       }
+      # The MCP tools embed the caller's query at request time. Without these the
+      # service defaults to jina with no key and every search 500s — the container
+      # still reports healthy, so it fails only when someone tries to use it.
+      env {
+        name  = "EMBEDDING_PROVIDER"
+        value = var.embedding_provider
+      }
+      env {
+        name  = "EMBEDDING_MODEL"
+        value = var.embedding_model
+      }
+      env {
+        name  = "EMBEDDING_DIM"
+        value = tostring(var.embedding_dim)
+      }
+      dynamic "env" {
+        for_each = var.jina_api_key == "" ? [] : [1]
+        content {
+          name        = "JINA_API_KEY"
+          secret_name = "jina-key"
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.embedding_provider != "jina" || var.jina_api_key != ""
+      error_message = "embedding_provider = \"jina\" needs jina_api_key. Pass it as TF_VAR_jina_api_key (never in terraform.tfvars — that file is committed), or set embedding_provider = \"fake\"."
     }
   }
 

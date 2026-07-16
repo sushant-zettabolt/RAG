@@ -1,12 +1,21 @@
+"""Hosts the MCP transports and REST /ingest.
+
+Retrieval is MCP-only. There are deliberately no REST retrieval endpoints: every
+read from the internet goes through /mcp/ (authenticated) or /mcp-public/
+(anonymous), so the RBAC filter lives in exactly one place. Ingest stays REST —
+it takes pre-computed vectors and is gated on the Ingest.Write role at APIM.
+"""
 import os
 from contextlib import asynccontextmanager
 from typing import Optional
+
 from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel
-from weaviate.classes.query import Filter
-from weaviate_client import connect_with_retry, ensure_schema, COLLECTION
-from auth import group_map, resolve_groups
+from pydantic import BaseModel, Field
+
 import mcp_server
+from auth import group_map
+from embedding import dim, validate_config
+from weaviate_client import COLLECTION, connect_with_retry, ensure_schema
 
 _client = None
 
@@ -14,31 +23,33 @@ _client = None
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     global _client
-    group_map()  # fail fast on a malformed GROUP_MAP instead of 500ing every request
+    # Fail the boot rather than every request: a malformed GROUP_MAP or an
+    # unusable embedding config would otherwise look healthy until first use.
+    group_map()
+    validate_config()
     _client = connect_with_retry()
-    ensure_schema(_client)
-    # Mounting the MCP app bypasses its own lifespan, so its session manager must be
-    # entered here or the first /mcp request raises "Task group is not initialized".
-    async with mcp_server.mcp.session_manager.run():
-        yield
-    if _client:
+    try:
+        ensure_schema(_client)
+        # Mounting an MCP app bypasses its own lifespan, so each session manager must
+        # be entered here or the first request raises "Task group is not initialized".
+        async with mcp_server.mcp.session_manager.run(), mcp_server.mcp_public.session_manager.run():
+            yield
+    finally:
         _client.close()
 
 
 app = FastAPI(title="MCP Weaviate Retrieval Service", lifespan=_lifespan)
 
 mcp_server.set_client_provider(lambda: _client)
-app.mount(
-    "/mcp",
-    mcp_server.mcp.streamable_http_app(
-        streamable_http_path="/",
-        transport_security=mcp_server.transport_security(),
-    ),
-)
+for path, server in (("/mcp", mcp_server.mcp), ("/mcp-public", mcp_server.mcp_public)):
+    app.mount(
+        path,
+        server.streamable_http_app(
+            streamable_http_path="/",
+            transport_security=mcp_server.transport_security(),
+        ),
+    )
 
-class RetrieveReq(BaseModel):
-    vector: list[float]
-    k: int = 5
 
 class IngestItem(BaseModel):
     content: str
@@ -49,39 +60,15 @@ class IngestItem(BaseModel):
     sensitivityLabel: str = "internal"
     isPublic: bool = False
 
+
 class IngestReq(BaseModel):
-    items: list[IngestItem]
+    items: list[IngestItem] = Field(min_length=1, max_length=500)
+
 
 @app.get("/health")
 def health():
     return {"status": "ok", "weaviate_ready": bool(_client and _client.is_ready())}
 
-@app.post("/retrieve")
-def retrieve(req: RetrieveReq, x_auth_groups: Optional[str] = Header(default="")):
-    # In cloud, APIM validates the JWT and injects X-Auth-Groups as Entra group GUIDs,
-    # which GROUP_MAP turns into the names documents are tagged with. Locally there is no
-    # APIM and no map, so you set the names yourself.
-    groups = resolve_groups(x_auth_groups)
-    if not groups:
-        return {"chunks": []}  # FAIL CLOSED: no authorization context => nothing
-    coll = _client.collections.get(COLLECTION)
-    res = coll.query.near_vector(
-        near_vector=req.vector, limit=req.k,
-        filters=Filter.by_property("securityGroups").contains_any(groups),
-        return_properties=["content", "department", "projects", "sensitivityLabel"],
-    )
-    return {"chunks": [o.properties for o in res.objects]}
-
-@app.post("/public")
-def public(req: RetrieveReq):
-    # UNAUTHENTICATED. Force isPublic == true. Ignore all client input except the query.
-    coll = _client.collections.get(COLLECTION)
-    res = coll.query.near_vector(
-        near_vector=req.vector, limit=req.k,
-        filters=Filter.by_property("isPublic").equal(True),   # hard-coded, fail closed
-        return_properties=["content", "department"],
-    )
-    return {"chunks": [o.properties for o in res.objects]}
 
 @app.post("/ingest")
 def ingest(req: IngestReq, x_ingest_role: Optional[str] = Header(default="")):
@@ -90,6 +77,18 @@ def ingest(req: IngestReq, x_ingest_role: Optional[str] = Header(default="")):
     if os.getenv("ENFORCE_LOCAL_INGEST_ROLE", "false").lower() == "true" \
        and "Ingest.Write" not in (x_ingest_role or ""):
         raise HTTPException(status_code=403, detail="Ingest.Write role required")
+
+    # Callers embed their own passages, so a client using a different model or width
+    # than the MCP tools query with would poison retrieval. Length is the part we can
+    # actually check; the model still has to match EMBEDDING_MODEL to be useful.
+    want = dim()
+    bad = [i for i, it in enumerate(req.items) if len(it.vector) != want]
+    if bad:
+        raise HTTPException(
+            status_code=422,
+            detail=f"items {bad[:5]} have vectors of the wrong length; expected {want}",
+        )
+
     coll = _client.collections.get(COLLECTION)
     with coll.batch.dynamic() as batch:
         for it in req.items:
@@ -103,7 +102,7 @@ def ingest(req: IngestReq, x_ingest_role: Optional[str] = Header(default="")):
                 vector=it.vector,
             )
     # The batch collects per-object errors instead of raising, so without this a
-    # fully-failed insert (e.g. wrong vector length) still reports success.
+    # fully-failed insert still reports success.
     failed = coll.batch.failed_objects
     if failed:
         raise HTTPException(

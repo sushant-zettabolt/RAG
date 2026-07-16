@@ -1,6 +1,25 @@
 # Implementation Spec — Secure MCP + Weaviate (for Claude Code)
 
-> **Read this together with `mcp-vectordb-architecture.md`.** That file is the design; this file is the exact build.
+> ## ⚠️ SUPERSEDED — historical brief, do not build from this
+>
+> This is the **original brief** that produced the repo, kept for provenance. It no
+> longer describes what `mcp-weaviate/` contains, and the file contents inlined below
+> are **stale**. Do not follow the "build exactly this" instruction — doing so would
+> reintroduce fixed bugs (among them an `/ingest` policy whose XML is malformed, so
+> APIM rejects it and the `Ingest.Write` gate never applies).
+>
+> **The code is the source of truth.** For current design, read
+> `mcp-vectordb-architecture.md`; for current usage, `mcp-weaviate/README.md`.
+>
+> What changed most since this was written:
+> - It specifies REST `/retrieve` and `/public`. **Both are gone.** Retrieval is
+>   MCP-only, over two transports (`/mcp/` authenticated, `/mcp-public/` anonymous).
+>   `/ingest` is the only REST route left.
+> - It has no MCP protocol implementation at all — despite the name, it describes a
+>   plain FastAPI service that no MCP client could connect to.
+> - Queries are embedded server-side (Jina) rather than supplied as vectors by callers.
+>
+> **Read this together with `mcp-vectordb-architecture.md`.** That file is the design; this file *was* the build.
 
 ---
 

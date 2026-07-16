@@ -1,21 +1,31 @@
+<!-- The one REST door left: ingest takes pre-computed vectors, gated on Ingest.Write. -->
 <policies>
   <inbound>
     <base />
-    <rate-limit-by-key calls="${calls}" renewal-period="60"
-        counter-key="@(context.Request.IpAddress)" />
     <validate-jwt header-name="Authorization" failed-validation-httpcode="401"
         output-token-variable-name="jwt">
       <openid-config url="https://login.microsoftonline.com/${tenant_id}/v2.0/.well-known/openid-configuration" />
       <audiences><audience>api://${api_app_id}</audience></audiences>
       <issuers><issuer>https://sts.windows.net/${tenant_id}/</issuer></issuers>
     </validate-jwt>
+    <!-- Quotes are &quot; because this is an XML attribute: a literal " ends it early
+         and APIM rejects the policy. Phrased with an early return to avoid && too. -->
     <choose>
-      <when condition="@{ var jwt=(Jwt)context.Variables["jwt"];
-          return !(jwt.Claims.ContainsKey("roles") && jwt.Claims["roles"].Contains("Ingest.Write")); }">
+      <when condition="@{
+          var jwt = (Jwt)context.Variables[&quot;jwt&quot;];
+          if (!jwt.Claims.ContainsKey(&quot;roles&quot;)) { return true; }
+          return !jwt.Claims[&quot;roles&quot;].Contains(&quot;Ingest.Write&quot;);
+      }">
         <return-response><set-status code="403" reason="Forbidden" /></return-response>
       </when>
     </choose>
+    <!-- Per user, not per IP — see pol-mcp.xml.tftpl. -->
+    <rate-limit-by-key calls="${calls}" renewal-period="60"
+        counter-key="@(((Jwt)context.Variables[&quot;jwt&quot;]).Subject ?? context.Request.IpAddress)" />
     <set-header name="Authorization" exists-action="delete" />
+    <!-- Ingest needs neither, and the service must never see a client-supplied one. -->
+    <set-header name="X-Auth-Groups" exists-action="delete" />
+    <set-header name="X-Ingest-Role" exists-action="delete" />
   </inbound>
   <backend><base /></backend>
   <outbound><base /></outbound>

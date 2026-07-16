@@ -23,15 +23,24 @@ mcp_min_replicas = 1 # set 0 in dev to cut idle cost
 mcp_max_replicas = 10
 mcp_image_tag    = "v1"
 
+# --- Embeddings ---
+# The MCP tools embed the caller's query at request time, so the service needs a
+# provider in Azure. Ingested vectors MUST come from this same model and width.
+# The API key is deliberately NOT here — this file is committed to git. Export it:
+#   export TF_VAR_jina_api_key='jina_...'
+embedding_provider = "jina" # "fake" deploys without a key but is not a real embedder
+embedding_model    = "jina-embeddings-v3"
+embedding_dim      = 1024 # must match the model; changing it invalidates existing data
+
 # --- API Management ---  💰 BIGGEST fixed cost
 apim_sku             = "Developer_1" # 💰 ~$50/mo, NO SLA. Prod: "Premium_1" ~$2,800+/mo
 apim_publisher_name  = "MCP-Weaviate"
 apim_publisher_email = "you@example.com" # << CHANGE
 
 # --- Per-endpoint rate limits (calls per 60s) ---
-rate_limit_retrieve = 100 # authenticated, per user
+rate_limit_retrieve = 100 # authenticated MCP (/mcp/), per user
 rate_limit_ingest   = 20  # authenticated + Ingest.Write, per user
-rate_limit_public   = 10  # UNAUTHENTICATED, per IP (stricter)
+rate_limit_public   = 10  # UNAUTHENTICATED MCP (/mcp-public/), per IP (stricter)
 
 # --- Network posture toggle ---
 # false (default) = dev/test: APIM Developer + MCP externally reachable so a single

@@ -21,10 +21,38 @@ resource "azurerm_api_management_api" "mcp" {
 }
 
 locals {
-  ops = {
-    retrieve = { method = "POST", url = "/retrieve" }
-    ingest   = { method = "POST", url = "/ingest" }
-    public   = { method = "POST", url = "/public" }
+  # MCP Streamable HTTP is not one POST endpoint: the client POSTs JSON-RPC, opens the
+  # server->client stream with GET, and ends the session with DELETE. All three need
+  # routing and the same policy, or the transport half-works.
+  mcp_methods = ["POST", "GET", "DELETE"]
+
+  ops = merge(
+    # Authenticated retrieval. Both search tools live here.
+    { for m in local.mcp_methods : "mcp-${lower(m)}" => {
+      method = m, url = "/mcp/", policy = "mcp"
+    } },
+    # Anonymous retrieval. This transport carries only search_public_documents.
+    { for m in local.mcp_methods : "mcp-public-${lower(m)}" => {
+      method = m, url = "/mcp-public/", policy = "mcp-public"
+    } },
+    # The one non-MCP door: ingest takes pre-computed vectors over REST.
+    { ingest = { method = "POST", url = "/ingest", policy = "ingest" } },
+  )
+
+  policy_vars = {
+    mcp = {
+      tenant_id  = data.azurerm_client_config.current.tenant_id
+      api_app_id = azuread_application.api.client_id
+      calls      = var.rate_limit_retrieve
+    }
+    mcp-public = {
+      calls = var.rate_limit_public
+    }
+    ingest = {
+      tenant_id  = data.azurerm_client_config.current.tenant_id
+      api_app_id = azuread_application.api.client_id
+      calls      = var.rate_limit_ingest
+    }
   }
 }
 
@@ -39,36 +67,14 @@ resource "azurerm_api_management_api_operation" "op" {
   url_template        = each.value.url
 }
 
-resource "azurerm_api_management_api_operation_policy" "retrieve" {
+resource "azurerm_api_management_api_operation_policy" "op" {
+  for_each            = local.ops
   api_name            = azurerm_api_management_api.mcp.name
   api_management_name = azurerm_api_management.apim.name
   resource_group_name = azurerm_resource_group.rg.name
-  operation_id        = azurerm_api_management_api_operation.op["retrieve"].operation_id
-  xml_content = templatefile("${path.module}/templates/pol-retrieve.xml.tftpl", {
-    tenant_id  = data.azurerm_client_config.current.tenant_id
-    api_app_id = azuread_application.api.client_id
-    calls      = var.rate_limit_retrieve
-  })
-}
-
-resource "azurerm_api_management_api_operation_policy" "ingest" {
-  api_name            = azurerm_api_management_api.mcp.name
-  api_management_name = azurerm_api_management.apim.name
-  resource_group_name = azurerm_resource_group.rg.name
-  operation_id        = azurerm_api_management_api_operation.op["ingest"].operation_id
-  xml_content = templatefile("${path.module}/templates/pol-ingest.xml.tftpl", {
-    tenant_id  = data.azurerm_client_config.current.tenant_id
-    api_app_id = azuread_application.api.client_id
-    calls      = var.rate_limit_ingest
-  })
-}
-
-resource "azurerm_api_management_api_operation_policy" "public" {
-  api_name            = azurerm_api_management_api.mcp.name
-  api_management_name = azurerm_api_management.apim.name
-  resource_group_name = azurerm_resource_group.rg.name
-  operation_id        = azurerm_api_management_api_operation.op["public"].operation_id
-  xml_content = templatefile("${path.module}/templates/pol-public.xml.tftpl", {
-    calls = var.rate_limit_public
-  })
+  operation_id        = azurerm_api_management_api_operation.op[each.key].operation_id
+  xml_content = templatefile(
+    "${path.module}/templates/pol-${each.value.policy}.xml.tftpl",
+    local.policy_vars[each.value.policy],
+  )
 }

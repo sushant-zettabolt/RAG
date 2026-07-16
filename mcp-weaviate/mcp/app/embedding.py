@@ -15,6 +15,26 @@ def dim() -> int:
     return int(os.getenv("EMBEDDING_DIM", "1024"))
 
 
+def provider() -> str:
+    return os.getenv("EMBEDDING_PROVIDER", "jina").lower()
+
+
+def validate_config() -> None:
+    """Raise unless this process can actually embed. Called at startup.
+
+    Without this a missing key surfaces as a 500 on the first search instead of a
+    failed boot, so a misconfigured revision goes live looking healthy.
+    """
+    p = provider()
+    if p not in _PROVIDERS:
+        raise ValueError(
+            f"Unknown EMBEDDING_PROVIDER: {p!r} (want {' or '.join(map(repr, _PROVIDERS))})"
+        )
+    if p == "jina" and not os.getenv("JINA_API_KEY"):
+        raise ValueError("EMBEDDING_PROVIDER=jina requires JINA_API_KEY")
+    dim()  # ValueError here beats a confusing failure deep in a query
+
+
 def _fake(texts: list[str], task: str) -> list[list[float]]:
     # Deterministic, offline, dimension-correct. Keeps the local stack and the test
     # suite runnable with no Jina key and no network. Similar text is NOT nearby in
@@ -43,18 +63,25 @@ def _jina(texts: list[str], task: str) -> list[list[float]]:
     )
     r.raise_for_status()
     data = r.json()["data"]
-    return [item["embedding"] for item in sorted(data, key=lambda d: d["index"])]
+    vectors = [item["embedding"] for item in sorted(data, key=lambda d: d["index"])]
+    # A model that ignores `dimensions` returns its native width, which Weaviate then
+    # rejects per-query with an opaque "vector lengths don't match". Say so here instead.
+    if vectors and len(vectors[0]) != dim():
+        raise ValueError(
+            f"{body['model']} returned {len(vectors[0])}-dim vectors but EMBEDDING_DIM={dim()}"
+        )
+    return vectors
+
+
+# One registry so embed() and validate_config() can't disagree about what's supported.
+_PROVIDERS = {"jina": _jina, "fake": _fake}
 
 
 def embed(texts: list[str], task: str) -> list[list[float]]:
     if not texts:
         return []
-    provider = os.getenv("EMBEDDING_PROVIDER", "jina").lower()
-    if provider == "fake":
-        return _fake(texts, task)
-    if provider == "jina":
-        return _jina(texts, task)
-    raise ValueError(f"Unknown EMBEDDING_PROVIDER: {provider!r} (want 'jina' or 'fake')")
+    validate_config()
+    return _PROVIDERS[provider()](texts, task)
 
 
 def embed_one(text: str, task: str) -> list[float]:

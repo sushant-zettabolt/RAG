@@ -1,21 +1,25 @@
 """Drives the MCP server over Streamable HTTP with the real protocol client.
 
-The security assertions mirror tests/test_endpoints.py: the MCP surface must enforce
-the same RBAC filter and fail-closed rules as the REST surface, since it is an
-alternate front door onto the same Weaviate collection.
+MCP is the only read path from the internet, so these tests carry the whole RBAC
+story. Two transports are exercised: /mcp/ (authenticated, both tools) and
+/mcp-public/ (anonymous, public tool only).
 """
+import os
+
 import httpx
 import pytest
+import requests
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 
 pytestmark = pytest.mark.asyncio
 
+DIM = int(os.getenv("EMBEDDING_DIM", "1024"))
 
-def _client(base_url, headers=None):
-    url = f"{base_url}/mcp/"
+
+def _client(base_url, headers=None, path="/mcp/"):
     http = httpx.AsyncClient(headers=headers or {}, timeout=30)
-    return Client(streamable_http_client(url, http_client=http))
+    return Client(streamable_http_client(f"{base_url}{path}", http_client=http))
 
 
 def _rows(result):
@@ -41,6 +45,22 @@ async def test_tool_schema_hides_context(base_url):
     props = tool.input_schema.get("properties", {})
     assert "query" in props
     assert "ctx" not in props and "context" not in props
+
+
+async def test_k_is_bounded_in_the_schema(base_url):
+    # An unbounded k lets one call scan the collection. The ceiling is advertised so a
+    # model sees it rather than discovering it as an error.
+    async with _client(base_url) as c:
+        tool = next(t for t in (await c.list_tools()).tools if t.name == "search_documents")
+    k = tool.input_schema["properties"]["k"]
+    assert k["minimum"] == 1 and k["maximum"] == 50
+
+
+@pytest.mark.parametrize("k", [0, -1, 999])
+async def test_out_of_range_k_is_rejected(base_url, auth, k):
+    async with _client(base_url, auth("finance")) as c:
+        result = await c.call_tool("search_documents", {"query": "Q3 report", "k": k})
+    assert result.is_error, f"k={k} was accepted"
 
 
 async def test_search_finance_sees_finance_doc(base_url, auth):
@@ -79,3 +99,44 @@ async def test_public_search_ignores_spoofed_auth_header(base_url, auth):
             await c.call_tool("search_public_documents", {"query": "Finance Q3 internal report.", "k": 5})
         )
     assert all(r.get("department") != "Finance" for r in rows)
+
+
+# --- the anonymous transport -------------------------------------------------
+# APIM routes /mcp-public/ without a JWT, so the authorized tool must not be reachable
+# there at all. The fail-closed check inside search_documents is the second line of
+# defence; not carrying the tool is the first.
+
+
+async def test_public_transport_exposes_only_the_public_tool(base_url, auth):
+    async with _client(base_url, auth("finance"), path="/mcp-public/") as c:
+        names = {t.name for t in (await c.list_tools()).tools}
+    assert names == {"search_public_documents"}
+
+
+async def test_public_transport_refuses_search_documents(base_url, auth):
+    async with _client(base_url, auth("finance"), path="/mcp-public/") as c:
+        result = await c.call_tool("search_documents", {"query": "Q3 report", "k": 5})
+    assert result.is_error
+
+
+async def test_ingest_then_search_roundtrip(base_url, env, auth):
+    # Spans both surfaces: written over REST, read back over MCP. The synthetic group
+    # narrows the filter to this one document, so the fake embedder's lack of semantic
+    # similarity doesn't matter — the assertion is about the write and the filter.
+    if env["_active"] != "local":
+        pytest.skip("uses a synthetic security group only meaningful in local header-auth mode")
+    payload = {
+        "items": [{
+            "content": "pytest roundtrip probe document",
+            "vector": [0.77] * DIM,
+            "securityGroups": ["QA-Test"],
+            "department": "QA",
+        }]
+    }
+    r = requests.post(f"{base_url}/ingest", json=payload, headers=auth("ingest"), timeout=10)
+    assert r.status_code == 200
+    assert r.json()["ingested"] == 1
+
+    async with _client(base_url, {"X-Auth-Groups": "QA-Test"}) as c:
+        rows = _rows(await c.call_tool("search_documents", {"query": "roundtrip probe", "k": 3}))
+    assert any(r.get("content") == "pytest roundtrip probe document" for r in rows)
