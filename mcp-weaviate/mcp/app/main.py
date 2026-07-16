@@ -1,9 +1,9 @@
-"""Hosts the MCP transports and REST /ingest.
+"""Hosts the MCP endpoint and REST /ingest + /health.
 
-Retrieval is MCP-only. There are deliberately no REST retrieval endpoints: every
-read from the internet goes through /mcp/ (authenticated) or /mcp-public/
-(anonymous), so the RBAC filter lives in exactly one place. Ingest stays REST —
-it takes pre-computed vectors and is gated on the Ingest.Write role at APIM.
+Retrieval is MCP-only, through the single /mcp/ endpoint (both the role-based and the
+public tools live there), so the RBAC filter lives in exactly one place. Ingest and
+health stay REST — ingest takes pre-computed vectors and is gated on the Ingest.Write
+role at APIM; health is an internal probe.
 """
 import os
 from contextlib import asynccontextmanager
@@ -30,9 +30,9 @@ async def _lifespan(app: FastAPI):
     _client = connect_with_retry()
     try:
         ensure_schema(_client)
-        # Mounting an MCP app bypasses its own lifespan, so each session manager must
+        # Mounting an MCP app bypasses its own lifespan, so the session manager must
         # be entered here or the first request raises "Task group is not initialized".
-        async with mcp_server.mcp.session_manager.run(), mcp_server.mcp_public.session_manager.run():
+        async with mcp_server.mcp.session_manager.run():
             yield
     finally:
         _client.close()
@@ -41,14 +41,13 @@ async def _lifespan(app: FastAPI):
 app = FastAPI(title="MCP Weaviate Retrieval Service", lifespan=_lifespan)
 
 mcp_server.set_client_provider(lambda: _client)
-for path, server in (("/mcp", mcp_server.mcp), ("/mcp-public", mcp_server.mcp_public)):
-    app.mount(
-        path,
-        server.streamable_http_app(
-            streamable_http_path="/",
-            transport_security=mcp_server.transport_security(),
-        ),
-    )
+app.mount(
+    "/mcp",
+    mcp_server.mcp.streamable_http_app(
+        streamable_http_path="/",
+        transport_security=mcp_server.transport_security(),
+    ),
+)
 
 
 class IngestItem(BaseModel):

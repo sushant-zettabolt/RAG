@@ -1,8 +1,9 @@
 """Drives the MCP server over Streamable HTTP with the real protocol client.
 
 MCP is the only read path from the internet, so these tests carry the whole RBAC
-story. Two transports are exercised: /mcp/ (authenticated, both tools) and
-/mcp-public/ (anonymous, public tool only).
+story. One endpoint (/mcp/) serves both tools; the difference between an
+authenticated and an anonymous caller is only whether a group header is present,
+mirroring APIM making auth optional on this route.
 """
 import os
 
@@ -101,22 +102,24 @@ async def test_public_search_ignores_spoofed_auth_header(base_url, auth):
     assert all(r.get("department") != "Finance" for r in rows)
 
 
-# --- the anonymous transport -------------------------------------------------
-# APIM routes /mcp-public/ without a JWT, so the authorized tool must not be reachable
-# there at all. The fail-closed check inside search_documents is the second line of
-# defence; not carrying the tool is the first.
+# --- the anonymous caller ----------------------------------------------------
+# APIM makes auth optional on /mcp/: a caller with no token reaches the same endpoint
+# with X-Auth-Groups stripped. search_documents is visible and callable to them, but
+# must fail closed to empty. That fail-closed check is the whole guarantee now, since
+# there is no separate transport hiding the tool.
 
 
-async def test_public_transport_exposes_only_the_public_tool(base_url, auth):
-    async with _client(base_url, auth("finance"), path="/mcp-public/") as c:
-        names = {t.name for t in (await c.list_tools()).tools}
-    assert names == {"search_public_documents"}
+async def test_anonymous_can_use_public_tool(base_url):
+    async with _client(base_url) as c:  # no auth header
+        rows = _rows(await c.call_tool("search_public_documents", {"query": "pricing", "k": 5}))
+    assert len(rows) >= 1
+    assert all(r.get("department") not in ("Finance", "Legal") for r in rows)
 
 
-async def test_public_transport_refuses_search_documents(base_url, auth):
-    async with _client(base_url, auth("finance"), path="/mcp-public/") as c:
-        result = await c.call_tool("search_documents", {"query": "Q3 report", "k": 5})
-    assert result.is_error
+async def test_anonymous_search_documents_is_empty(base_url):
+    async with _client(base_url) as c:  # no auth header
+        rows = _rows(await c.call_tool("search_documents", {"query": "Q3 report", "k": 5}))
+    assert rows == []
 
 
 async def test_ingest_then_search_roundtrip(base_url, env, auth):

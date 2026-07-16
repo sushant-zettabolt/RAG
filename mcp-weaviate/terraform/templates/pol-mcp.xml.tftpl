@@ -1,25 +1,45 @@
-<!-- Authenticated MCP transport (/mcp/). Validates the Entra token and converts it
-     into the only authorization signal the service trusts: X-Auth-Groups. -->
+<!-- The single retrieval endpoint (/mcp/). Auth is OPTIONAL here:
+
+       * a request WITH a bearer token is validated, its groups injected, and rate
+         limited per user  -> search_documents returns the caller's chunks.
+       * a request WITHOUT one is passed through anonymously with X-Auth-Groups
+         stripped, rate limited per IP on a stricter number -> search_documents sees
+         no groups and fails closed to empty; search_public_documents still works.
+
+     Note all &quot; are escaped: these are C# expressions inside XML attributes, so a
+     literal " would end the attribute and APIM would reject the policy. -->
 <policies>
   <inbound>
     <base />
-    <!-- Before the rate limit: the counter keys off the token, and an unauthenticated
-         caller should get a 401 rather than consume someone's quota. -->
-    <validate-jwt header-name="Authorization" failed-validation-httpcode="401"
-        output-token-variable-name="jwt">
-      <openid-config url="https://login.microsoftonline.com/${tenant_id}/v2.0/.well-known/openid-configuration" />
-      <audiences><audience>api://${api_app_id}</audience></audiences>
-      <issuers><issuer>https://sts.windows.net/${tenant_id}/</issuer></issuers>
-    </validate-jwt>
-    <!-- Per user, not per IP: an IP counter throttles a whole NAT'd office as if it
-         were one caller, and lets one user burn the limit for everyone behind it. -->
-    <rate-limit-by-key calls="${calls}" renewal-period="60"
-        counter-key="@(((Jwt)context.Variables[&quot;jwt&quot;]).Subject ?? context.Request.IpAddress)" />
-    <!-- override, not append: a client-supplied X-Auth-Groups never survives. -->
-    <set-header name="X-Auth-Groups" exists-action="override">
-      <value>@{ var jwt=(Jwt)context.Variables["jwt"];
-        return jwt.Claims.ContainsKey("groups") ? string.Join(",", jwt.Claims["groups"]) : ""; }</value>
-    </set-header>
+    <choose>
+      <when condition="@(context.Request.Headers.ContainsKey(&quot;Authorization&quot;))">
+        <!-- Authenticated path. A present-but-invalid token fails here with 401
+             rather than silently falling through to anonymous access. -->
+        <validate-jwt header-name="Authorization" failed-validation-httpcode="401"
+            output-token-variable-name="jwt">
+          <openid-config url="https://login.microsoftonline.com/${tenant_id}/v2.0/.well-known/openid-configuration" />
+          <audiences><audience>api://${api_app_id}</audience></audiences>
+          <issuers><issuer>https://sts.windows.net/${tenant_id}/</issuer></issuers>
+        </validate-jwt>
+        <!-- Per user, not per IP: an IP counter throttles a whole NAT'd office as one
+             caller and lets one user burn the limit for everyone behind it. -->
+        <rate-limit-by-key calls="${retrieve_calls}" renewal-period="60"
+            counter-key="@(((Jwt)context.Variables[&quot;jwt&quot;]).Subject ?? context.Request.IpAddress)" />
+        <!-- override, not append: a client-supplied X-Auth-Groups never survives. -->
+        <set-header name="X-Auth-Groups" exists-action="override">
+          <value>@{ var jwt=(Jwt)context.Variables["jwt"];
+            return jwt.Claims.ContainsKey("groups") ? string.Join(",", jwt.Claims["groups"]) : ""; }</value>
+        </set-header>
+      </when>
+      <otherwise>
+        <!-- Anonymous path. Stricter per-IP limit plus a daily ceiling. -->
+        <rate-limit-by-key calls="${public_calls}" renewal-period="60" counter-key="@(context.Request.IpAddress)" />
+        <quota-by-key calls="500" renewal-period="86400" counter-key="@(context.Request.IpAddress)" />
+        <!-- No token means no authorization: drop any X-Auth-Groups a caller tried to
+             assert, so search_documents fails closed rather than trusting it. -->
+        <set-header name="X-Auth-Groups" exists-action="delete" />
+      </otherwise>
+    </choose>
     <set-header name="Authorization" exists-action="delete" />
   </inbound>
   <backend>

@@ -2,29 +2,37 @@
 
 A service wrapping a self-hosted **Weaviate** vector database, serving
 access-controlled document chunks. **Reading is MCP-only** (Model Context Protocol,
-Streamable HTTP): every read from the internet goes through one of two MCP
-transports, so the RBAC filter lives in exactly one place. Writing is the single
-exception — ingest is REST, because it takes pre-computed vectors.
+Streamable HTTP): all retrieval goes through a single `/mcp/` endpoint, so the RBAC
+filter lives in exactly one place. Writing and health are REST.
 
-**MCP** — takes text and embeds it for you, so an MCP client (Claude Desktop, an
-agent) can point straight at it:
+**MCP** — one endpoint, `/mcp/`. Takes text and embeds it for you, so an MCP client
+(Claude Desktop, an agent) can point straight at it. **Auth is optional on this
+endpoint** — a bearer token gets you role-based results, no token gets you public
+ones:
 
-| Transport       | Auth                          | Tools exposed                                | Rate limit             |
-|-----------------|-------------------------------|----------------------------------------------|------------------------|
-| **`/mcp/`**       | **Authenticated** (Entra JWT) | `search_documents`, `search_public_documents` | per user (default 100) |
-| **`/mcp-public/`**| **Unauthenticated**           | `search_public_documents` only                | per IP, stricter (10)  |
+| Tool                      | With a token (authenticated)              | With no token (anonymous)      |
+|---------------------------|-------------------------------------------|--------------------------------|
+| `search_documents`        | chunks in the caller's security groups    | **empty** (fails closed)       |
+| `search_public_documents` | public chunks                             | public chunks                  |
 
-Two servers rather than one endpoint with a permission check: the anonymous
-transport does not *carry* `search_documents`, so an unauthenticated caller can't
-invoke it and never sees it in `tools/list`. The fail-closed check inside the tool
-is the second line of defence, not the only one.
+Both tools are visible to every caller; the difference is entirely in what they
+return. `search_documents` reads the caller's groups and **fails closed to empty**
+when there are none; `search_public_documents` takes no auth context and can only
+ever return `isPublic == true` rows. Rate limits differ by caller: authenticated
+requests are counted **per user** (default 100/min), anonymous ones **per IP** on a
+stricter number (default 10/min) plus a daily quota.
 
-**REST** — the one non-MCP door:
+> **One endpoint, so the anonymous caller *sees* `search_documents`** (and may call
+> it — it just returns nothing). An earlier design used a second, separate MCP server
+> that didn't carry the tool at all; this is simpler, at the cost of that extra layer.
+> The guarantee now rests entirely on the fail-closed check, so that check is load-bearing.
 
-| Endpoint  | Auth                               | Purpose                   | Rate limit            |
-|-----------|------------------------------------|---------------------------|-----------------------|
-| `/ingest` | **Authenticated + `Ingest.Write`** | Add docs/vectors/metadata | per user (default 20) |
-| `/health` | internal probe                     | liveness (not routed by APIM) | —                 |
+**REST** — everything that isn't retrieval:
+
+| Endpoint  | Auth                               | Purpose                       | Rate limit            |
+|-----------|------------------------------------|-------------------------------|-----------------------|
+| `/ingest` | **Authenticated + `Ingest.Write`** | Add docs/vectors/metadata     | per user (default 20) |
+| `/health` | internal probe                     | liveness (not routed by APIM) | —                     |
 
 Ingested vectors must come from the same model and width the MCP tools query with
 (`EMBEDDING_*`), or retrieval returns noise. `/ingest` enforces the width; matching
@@ -75,18 +83,18 @@ In `terraform/terraform.tfvars`:
 ```bash
 cp local/.env.example local/.env      # single place for local config
 make local-up                         # build + run Weaviate + MCP, auto-create schema, seed
-make verify                           # smoke test the security checks on both MCP transports
+make verify                           # smoke test the security checks on the /mcp/ endpoint
 make local-down                       # stop + delete the volume
 ```
 
-`make verify` must show `/health` → `ok`, then `PASS` for all 10 checks, which drive
-the real MCP protocol client against both transports:
+`make verify` must show `/health` → `ok`, then `PASS` for every check, which drive
+the real MCP protocol client against the single `/mcp/` endpoint:
 - `/retrieve` and `/public` are **gone** (404) — retrieval has no REST path
-- `/mcp/` as `Finance` → returns the **Finance** doc
-- `/mcp/` as `Finance` aimed at Legal's content → **never** leaks Legal
-- `/mcp/` with **no** groups → returns **empty** (fail-closed)
+- authenticated as `Finance` → returns the **Finance** doc
+- authenticated as `Finance` aimed at Legal's content → **never** leaks Legal
 - `search_public_documents` → public only, even with a spoofed group header
-- `/mcp-public/` → exposes **only** the public tool, and **refuses** `search_documents`
+- anonymous (no token) `search_public_documents` → public chunks
+- anonymous `search_documents` → **empty** (fails closed)
 
 > **Local vs cloud auth.** Locally there is no APIM, so you set `X-Auth-Groups`
 > yourself to simulate the claim APIM would inject from a validated JWT. In
@@ -176,13 +184,13 @@ make test                                        # installs tests/requirements.t
 
 Covers the MCP surface (the whole read path): the right department's doc comes back,
 cross-group isolation (a Finance-scoped query aimed at Legal's own content never
-leaks Legal), the no-groups fail-closed case, `search_public_documents` ignoring a
-spoofed auth header, and the anonymous transport exposing *only* the public tool and
-refusing `search_documents`. Plus: health, that `/retrieve` and `/public` stay **404**
-(retrieval must not regrow a REST path), an ingest → MCP-search round trip, that
-`/ingest` rejects a wrong-length vector instead of reporting success, that `k` is
-bounded in the schema and out-of-range values are rejected, that tools don't expose
-the injected `ctx`, and the `GROUP_MAP` resolution rules.
+leaks Legal), `search_public_documents` ignoring a spoofed auth header, and the two
+anonymous cases on the shared endpoint — `search_public_documents` still works, while
+`search_documents` fails closed to empty. Plus: health, that `/retrieve` and
+`/public` stay **404** (retrieval must not regrow a REST path), an ingest → MCP-search
+round trip, that `/ingest` rejects a wrong-length vector instead of reporting success,
+that `k` is bounded in the schema and out-of-range values are rejected, that tools
+don't expose the injected `ctx`, and the `GROUP_MAP` resolution rules.
 
 `tests/test_auth.py` runs in-process rather than against the container — it's the
 only place the **cloud** group path can be covered, since local mode has no APIM
@@ -267,6 +275,31 @@ Inline `💰` comments in `terraform.tfvars` mark each cost driver. The
 `azurerm_consumption_budget_resource_group` in `budget.tf` emails
 `budget_contact_emails` at 80% and 100% of `budget_amount` — set both before deploying.
 
+### Those monthly figures are for something left running
+
+Azure bills APIM **hourly** and most else **per second**, so the `/mo` numbers are
+`hourly-rate × 730`. A short test costs a slice of that, not the whole month:
+
+| SKU | Monthly | ≈ Hourly | A ~1-hour test |
+|---|---|---|---|
+| APIM `Developer_1` | ~$50 | ~$0.07 | a few cents |
+| APIM `Premium_1` | ~$2,800 | ~$3.85 | a few dollars |
+
+So **spinning up for an hour and running `make destroy` is cheap** — you do *not* pay
+$2,800 to try it. Three caveats:
+
+1. **You must actually tear down.** Billing stops at `make destroy`, not when you stop
+   using it. Leaving it up is what costs the monthly figure.
+2. **APIM takes 30–45+ min to provision** (Premium longer), so most of a 1-hour window
+   is the gateway coming up. Budget for that, or the test outlives the hour.
+3. **You probably don't need Premium to test.** Premium is only for
+   `private_networking = true` (VNet injection). A functional end-to-end test runs on
+   `Developer_1` + `private_networking = false` — the current defaults — for cents.
+
+**Local costs nothing.** `make local-up` is Docker only; the sole external charge is
+Jina embedding tokens (fractions of a cent). Validate everything locally first, then
+use Azure only to check the APIM/Entra wiring.
+
 ---
 
 ## Layout
@@ -276,8 +309,8 @@ mcp-weaviate/
 ├── Makefile                 # local-up / local-down / verify | init / plan / deploy / destroy
 ├── local/                   # docker-compose local stack + .env (single local config)
 ├── mcp/                     # the service (Dockerfile, app/)
-│   └── app/  main.py        # mounts /mcp + /mcp-public, serves REST /ingest + /health
-│              mcp_server.py # the two MCP servers and their tools
+│   └── app/  main.py        # mounts /mcp, serves REST /ingest + /health
+│              mcp_server.py # the MCP server and its two tools
 │              auth.py       # X-Auth-Groups -> group names (GROUP_MAP)
 │              embedding.py  # jina | fake providers, startup validation
 └── terraform/               # Azure IaC; terraform.tfvars = single Azure config

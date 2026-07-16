@@ -2,15 +2,14 @@
 
 ## Executive Summary
 
-An **MCP service wraps a self-hosted Weaviate vector database** (running in Docker with a mounted persistent volume) and serves access-controlled document chunks. **Reading is MCP-only**: every read from the internet arrives over the Model Context Protocol (Streamable HTTP), so the RBAC filter has exactly one implementation. Writing is the single exception — ingest stays REST because it carries pre-computed vectors. Three routes through API Management:
+An **MCP service wraps a self-hosted Weaviate vector database** (running in Docker with a mounted persistent volume) and serves access-controlled document chunks. **Reading is MCP-only**: all retrieval arrives over the Model Context Protocol (Streamable HTTP) on a **single `/mcp/` endpoint**, so the RBAC filter has exactly one implementation. Writing and health are REST. Two routes through API Management:
 
 | Route | Kind | Auth | Purpose | Rate limit |
 |---|---|---|---|---|
-| `/mcp/` | **MCP** | **Authenticated** (Entra JWT) | RBAC-filtered semantic search (`search_documents`, `search_public_documents`) | Standard (per user) |
-| `/mcp-public/` | **MCP** | **Unauthenticated** | Public-only search (`search_public_documents` **only**) | **Stricter (per IP)** |
+| `/mcp/` | **MCP** | **Optional** (Entra JWT) | Semantic search — `search_documents` (role-based) + `search_public_documents` (public) | per user if authenticated, else stricter per IP |
 | `/ingest` | **REST** | **Authenticated + `Ingest.Write` role** | Add documents/vectors/metadata to Weaviate | Moderate (per user) |
 
-The two MCP routes are **two separate MCP servers**, not one endpoint with a permission check. The anonymous transport does not *carry* `search_documents`, so an unauthenticated caller cannot invoke it and never sees it in `tools/list`. The fail-closed check inside the tool is a second line of defence rather than the only one.
+The `/mcp/` endpoint makes authentication **optional**: a request carrying a bearer token is validated and its groups injected (role-based results); a request with no token is passed through anonymously with `X-Auth-Groups` stripped (public results). Both tools are visible to every caller. The guarantee rests on the tools themselves — `search_documents` **fails closed to empty** when it sees no groups, and `search_public_documents` can only ever return `isPublic == true` rows. Because the endpoint is shared, an anonymous caller *sees* `search_documents` and may call it; it simply returns nothing.
 
 Security stays layered: **authentication** at the edge (Entra ID + APIM), **authorization context** extracted from the token by APIM, and **MCP as a pure Weaviate wrapper** that translates that context into a Weaviate `where` filter. Access control is enforced by the filter inside Weaviate — unauthorized chunks are never returned.
 
@@ -19,8 +18,8 @@ Security stays layered: **authentication** at the edge (Entra ID + APIM), **auth
 |---|---|
 | **Vector DB** | Azure AI Search → **self-hosted Weaviate in Docker** with a **mounted persistent volume** (managed disk). |
 | **Metadata filtering** | OData `$filter` → **Weaviate `where` filters** (`ContainsAny`, `Equal`, etc.) on object properties. |
-| **Retrieval is MCP** | REST `/retrieve` and `/public` are **gone**. Both read paths are MCP tools, so an agent can point at the service directly and the filter has one home. |
-| **Two MCP servers** | Authorization is a property of the **transport**, not just a runtime check: the anonymous server has no authorized tool to reach. |
+| **Retrieval is MCP** | REST `/retrieve` and `/public` are **gone**. Both read paths are MCP tools on one endpoint, so an agent can point at the service directly and the filter has one home. |
+| **One endpoint, optional auth** | A single `/mcp/` route serves both authenticated and anonymous callers; APIM decides which by whether a token is present. Simpler than a second server, at the cost of hiding the authorized tool from anonymous `tools/list` — so the fail-closed check is load-bearing. |
 | **Server-side embedding** | The MCP tools take **text** and embed it (Jina API), so callers no longer need to reproduce the model client-side. Ingest still carries vectors. |
 | **Kept: `/ingest`** | Authenticated, role-gated write path to load chunks + vectors + access metadata into Weaviate. |
 
@@ -30,9 +29,9 @@ Security stays layered: **authentication** at the edge (Entra ID + APIM), **auth
 
 | Component | Azure Service | Why | Alternatives |
 |---|---|---|---|
-| **API Gateway** | Azure API Management (APIM) | One front door hosting all **three routes**, each with its own policy (auth, role check, per-route rate limit, claim extraction). MCP needs **POST + GET + DELETE** routed per transport (JSON-RPC, SSE stream, session end) and `buffer-response="false"` so the stream isn't held | Azure Front Door (global edge in front of APIM) |
-| **Rate Limiting** | APIM `rate-limit-by-key` per operation | `/mcp-public/` keyed by **client IP** (stricter); `/mcp/` & `/ingest` keyed by the **token subject** — an IP counter would throttle a NAT'd office as one caller | Front Door WAF rate-limit rules (extra layer for the public route) |
-| **Authentication** | Microsoft Entra ID (OAuth2/OIDC/SSO) | APIM `validate-jwt` on `/mcp/` and `/ingest`; `/mcp-public/` skips it entirely | Entra External ID (B2B/B2C) |
+| **API Gateway** | Azure API Management (APIM) | One front door hosting both routes, each with its own policy (auth, role check, per-route rate limit, claim extraction). MCP needs **POST + GET + DELETE** routed (JSON-RPC, SSE stream, session end) and `buffer-response="false"` so the stream isn't held | Azure Front Door (global edge in front of APIM) |
+| **Rate Limiting** | APIM `rate-limit-by-key` per operation | On `/mcp/` a `<choose>` splits it: authenticated calls keyed by **token subject** (per user), anonymous calls by **client IP** on a stricter number plus a daily quota — an IP counter alone would throttle a NAT'd office as one caller | Front Door WAF rate-limit rules (extra layer for anonymous traffic) |
+| **Authentication** | Microsoft Entra ID (OAuth2/OIDC/SSO) | On `/mcp/` `validate-jwt` runs **only if an `Authorization` header is present** (auth is optional there); on `/ingest` it is always required | Entra External ID (B2B/B2C) |
 | **RBAC / Authorization** | Entra ID groups + **`Ingest.Write` app role**, forwarded by APIM | Retrieval filters by the user's groups; ingest requires the `Ingest.Write` role claim. The `groups` claim carries **object IDs**, mapped back to names by `GROUP_MAP` | OPA sidecar for complex policy-as-code |
 | **MCP Service** | Azure Container Apps | Hosts both MCP servers + REST ingest; serverless, KEDA autoscaling; talks to Weaviate over the private network. Ingress is **IP-restricted to APIM** so the token check can't be bypassed | AKS; App Service |
 | **Vector Database** | **Weaviate (Docker)** on a **VM/VMSS + Premium SSD managed disk** | Self-hosted vector DB with a **mounted volume**; block storage gives the IOPS/consistency a DB needs | **AKS StatefulSet + Azure Disk**; Container Apps + Azure Files (NFS) *(caveats below)* |
@@ -54,9 +53,11 @@ Security stays layered: **authentication** at the edge (Entra ID + APIM), **auth
 
 ## 2. End-to-End Request Flows
 
-### Flow A — Authenticated Retrieval (MCP `/mcp/`, tool `search_documents`)
+Both retrieval flows hit the **same `/mcp/` endpoint**; APIM branches on whether an `Authorization` header is present.
+
+### Flow A — Authenticated Retrieval (MCP `/mcp/`, token present, tool `search_documents`)
 1. MCP client (Claude Desktop, an agent) → **Front Door/WAF** → **APIM `/mcp/`** with a bearer token.
-2. APIM runs `validate-jwt`, then applies the **standard rate limit keyed by the token subject**, overwrites `X-Auth-Groups` with the `groups` claim (**object IDs**), and **deletes the inbound `Authorization` header**. `override` means a client-supplied `X-Auth-Groups` never survives.
+2. APIM sees the `Authorization` header, so the **authenticated branch** runs: `validate-jwt`, then a **rate limit keyed by the token subject**, overwrite `X-Auth-Groups` with the `groups` claim (**object IDs**), and **delete the inbound `Authorization` header**. `override` means a client-supplied `X-Auth-Groups` never survives.
 3. APIM → **MCP** (POST for JSON-RPC; GET holds the SSE stream, forwarded unbuffered).
 4. MCP maps the object IDs back to group names via **`GROUP_MAP`**, dropping anything unmapped, and **embeds the query text**.
 5. MCP builds a Weaviate `where` filter: `securityGroups ContainsAny [user groups]`. **Fail closed** — no groups ⇒ an empty result, never an unfiltered one.
@@ -70,12 +71,13 @@ Security stays layered: **authentication** at the edge (Entra ID + APIM), **auth
 4. MCP validates/normalizes metadata (defaults `isPublic=false`, stamps access labels), then **upserts** objects into Weaviate.
 5. Weaviate **persists to the mounted volume**; MCP returns the result.
 
-### Flow C — Public Unauthenticated (MCP `/mcp-public/`, tool `search_public_documents`)
-1. Anonymous MCP client → **Front Door/WAF** → APIM `/mcp-public/`. **No token.**
-2. APIM applies a **stricter per-IP rate limit** plus a daily quota, **skips JWT validation**, and **strips any client-supplied auth/groups headers**.
-3. APIM → the **public MCP server**, which exposes `search_public_documents` and nothing else. `search_documents` is not registered on this transport, so it cannot be called here at all — `tools/list` doesn't even show it.
-4. MCP embeds the query and **forcibly** applies `isPublic == true`. The tool takes no request context, so there is no header it could be widened by. Fail closed.
-5. MCP → Weaviate `nearVector` + `where isPublic=true` → returns **only public chunks** → APIM → client.
+### Flow C — Anonymous Retrieval (MCP `/mcp/`, no token)
+1. Anonymous MCP client → **Front Door/WAF** → APIM `/mcp/`. **No `Authorization` header.**
+2. APIM takes the **anonymous branch**: a **stricter per-IP rate limit** plus a daily quota, no JWT validation, and it **deletes `X-Auth-Groups`** so a caller can't assert one.
+3. APIM → **MCP** — the same server and the same two tools an authenticated caller sees.
+4. If the client calls `search_public_documents`, MCP **forcibly** applies `isPublic == true` (the tool takes no request context, so no header can widen it) → only public chunks.
+5. If the client instead calls `search_documents`, MCP finds **no groups** in the (stripped) header and **fails closed to an empty result** — the tool is reachable but returns nothing.
+6. MCP → Weaviate `nearVector` + `where` → APIM → client.
 
 ---
 
@@ -89,7 +91,7 @@ flowchart TB
     subgraph Edge["🌐 Edge Layer"]
         direction LR
         AFD["🛡️ Azure Front Door + WAF"]
-        APIM["🚪 Azure API Management<br/>3 Routes • Per-Route Rate Limits<br/>JWT Validation • Claim Extraction<br/>Only permitted caller of MCP (IP allow-list)"]
+        APIM["🚪 Azure API Management<br/>2 Routes • Per-Route Rate Limits<br/>Optional JWT on /mcp/ • Claim Extraction<br/>Only permitted caller of MCP (IP allow-list)"]
     end
 
     subgraph Identity["🔐 Identity Layer"]
@@ -97,7 +99,7 @@ flowchart TB
     end
 
     subgraph MCP["🔧 MCP Layer"]
-        MCPServer["📦 MCP Service — Azure Container Apps<br/>/mcp/ server: search_documents + search_public_documents<br/>/mcp-public/ server: search_public_documents ONLY<br/>REST /ingest • Embeds queries • Builds where-filters<br/>No Identity • No RBAC ownership"]
+        MCPServer["📦 MCP Service — Azure Container Apps<br/>/mcp/ server: search_documents + search_public_documents<br/>REST /ingest + /health • Embeds queries<br/>Builds where-filters • Fails closed<br/>No Identity • No RBAC ownership"]
     end
 
     subgraph VectorDB["🗄️ Vector Database Layer"]
@@ -117,9 +119,9 @@ flowchart TB
     APIM -->|"Token Validation Request"| Entra
     Entra -->|"JWT + Group / Role Claims"| APIM
 
-    APIM -->|"① /mcp/ — MCP, Authenticated<br/>Query Text + X-Auth-Groups (object IDs)<br/>Rate Limit: standard, per token subject"| MCPServer
-    APIM -->|"② /ingest — REST, Auth + Ingest.Write role<br/>Docs + Vectors + Metadata<br/>Rate Limit: moderate, per token subject"| MCPServer
-    APIM -->|"③ /mcp-public/ — MCP, Unauthenticated<br/>Query Text, auth headers stripped<br/>Rate Limit: STRICTER, per IP"| MCPServer
+    APIM -->|"① /mcp/ + token — Authenticated<br/>Query Text + X-Auth-Groups (object IDs)<br/>Rate Limit: standard, per token subject"| MCPServer
+    APIM -->|"② /mcp/ no token — Anonymous<br/>Query Text, X-Auth-Groups stripped<br/>Rate Limit: STRICTER, per IP"| MCPServer
+    APIM -->|"③ /ingest — REST, Auth + Ingest.Write role<br/>Docs + Vectors + Metadata<br/>Rate Limit: moderate, per token subject"| MCPServer
 
     MCPServer -.->|"Embed query text"| Jina["🧠 Jina Embeddings API"]
     MCPServer -->|"nearVector + where Filter"| Weaviate
@@ -151,8 +153,8 @@ flowchart TB
 
 **Guarantees visible in the diagram:**
 - MCP has **no edge to Entra ID** — it never validates identity; it only translates the APIM-supplied context.
-- The `/mcp-public/` path is visibly on a **stricter, per-IP** limit and carries **no auth context**.
-- The two MCP servers carry **different tool sets**: the authorized tool does not exist on the anonymous transport.
+- The anonymous branch of `/mcp/` is on a **stricter, per-IP** limit and carries **no auth context** (`X-Auth-Groups` deleted).
+- Both callers reach the **same tools**; `search_documents` returns nothing without groups, so the anonymous branch can't read protected content even though the tool is visible.
 - **APIM is the only arrow into MCP** — the IP allow-list makes that structural, not just conventional.
 - Weaviate persists to a **mounted managed disk**; MCP is its only client.
 
@@ -160,7 +162,7 @@ flowchart TB
 
 ## 4. Security Considerations
 
-**Authentication.** Entra ID issues OAuth2/OIDC tokens. APIM's `validate-jwt` verifies tokens on `/mcp/` and `/ingest`. `/mcp-public/` deliberately skips authentication but is compensated by a stricter rate limit, a daily quota, and a transport that carries only the public tool.
+**Authentication.** Entra ID issues OAuth2/OIDC tokens. On `/ingest`, `validate-jwt` is always required. On `/mcp/`, authentication is **optional**: APIM validates a token only if an `Authorization` header is present, and otherwise serves the request anonymously. A present-but-invalid token still fails with 401 — the anonymous path is for callers who send *no* token, not for callers who send a bad one. The anonymous path is compensated by a stricter per-IP rate limit and a daily quota.
 
 **Authorization.** Entra ID decides group/role membership; APIM forwards it. `/mcp/` uses the user's `groups`; `/ingest` requires the `Ingest.Write` **app role** (APIM returns 403 if absent). MCP never invents or stores roles.
 
@@ -170,7 +172,7 @@ flowchart TB
 
 **Metadata filtering.** Every object carries access properties (`securityGroups`, `department`, `projects`, `sensitivityLabel`, `isPublic`). At query time these become a Weaviate `where` filter evaluated **inside Weaviate**, so unauthorized objects are structurally excluded regardless of similarity.
 
-**Public transport — the critical control.** `search_public_documents` **forcibly** sets `isPublic == true` and takes **no request context**, so there is no header it could be widened by. APIM also strips inbound auth/groups headers on this route. Crucially, the anonymous transport is a **separate MCP server that does not register `search_documents` at all** — the authorized tool is not reachable there even if the fail-closed check inside it were wrong. It **fails closed** at two levels.
+**Fail-closed retrieval — the critical control.** With one shared endpoint, an anonymous caller can *see and call* `search_documents`; the control is that it returns **nothing** without groups. Two things must hold together: (1) `search_documents` returns an empty result whenever the resolved group list is empty — no groups, no unfiltered fallback; and (2) APIM **deletes `X-Auth-Groups`** on the anonymous branch, so a caller can't supply their own. `search_public_documents` is independently safe: it **forcibly** sets `isPublic == true` and takes **no request context**, so no header can widen it. Since the tool-hiding layer of the earlier two-server design is gone, the empty-on-no-groups check is load-bearing and is covered directly by tests.
 
 **Ingest endpoint hardening.** Role-gated (`Ingest.Write`); MCP validates/normalizes metadata, defaults `isPublic=false`, and only marks content public deliberately. Consider payload size limits and schema validation to prevent poisoning.
 
@@ -195,10 +197,10 @@ flowchart TB
 
 **High availability.** VMSS or **AKS multi-node Weaviate cluster** (replication factor ≥ 2) for query HA; snapshot the managed disk on a schedule and/or use **Weaviate's backup module to Azure Blob** for point-in-time recovery. APIM Premium multi-region + Front Door for global failover.
 
-**Scalability.** MCP scales via KEDA (HTTP concurrency). Weaviate scales vertically (RAM) and horizontally (cluster/sharding). `/mcp-public/` traffic is isolated by its own rate limit so anonymous load can't starve authenticated users. Note MCP sessions are **stateful and sticky to a replica**, and `search_*` calls block on the embedding API — size concurrency for that round trip, not just Weaviate's.
+**Scalability.** MCP scales via KEDA (HTTP concurrency). Weaviate scales vertically (RAM) and horizontally (cluster/sharding). Anonymous traffic on `/mcp/` is held to its own stricter per-IP limit so it can't starve authenticated users. Note MCP sessions are **stateful and sticky to a replica**, and `search_*` calls block on the embedding API — size concurrency for that round trip, not just Weaviate's.
 
 **Cost optimization.** Self-hosting Weaviate replaces the fixed AI Search unit fee with **VM + disk** (often cheaper, but you own the ops). Use **burstable B-series** VMs in dev, scale-to-zero MCP in non-prod, APIM Developer/Standard unless VNet injection forces Premium, and set Log Analytics retention + budgets. Snapshot rather than run duplicate DBs for backup.
 
 ---
 
-*Identity (Entra ID), authorization handoff (APIM), retrieval/ingest execution (MCP), and vector storage (self-hosted Weaviate on a mounted disk) stay strictly separated. Retrieval is MCP-only, so the RBAC filter has exactly one implementation. The unauthenticated `/mcp-public/` transport is fail-closed to public-only content, rate-limited independently, and does not carry the authorized tool at all — so no single component, route, or check can grant unauthorized access.*
+*Identity (Entra ID), authorization handoff (APIM), retrieval/ingest execution (MCP), and vector storage (self-hosted Weaviate on a mounted disk) stay strictly separated. Retrieval is MCP-only on a single endpoint, so the RBAC filter has exactly one implementation. Anonymous callers reach the same endpoint with their auth context stripped; `search_documents` fails closed to empty and `search_public_documents` is hard-limited to public content — so no single component, route, or check can grant unauthorized access.*

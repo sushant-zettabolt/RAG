@@ -1,10 +1,20 @@
 """The MCP surface — the only way in from the internet, apart from REST /ingest.
 
-Two servers, not one. APIM validates a JWT on /mcp/ and injects X-Auth-Groups; it
-routes /mcp-public/ anonymously and strips that header. Splitting them means the
-anonymous transport does not carry search_documents at all: an unauthenticated
-caller cannot call it, and never even sees it in tools/list. The fail-closed check
-inside the tool stays as a second line of defence, not the only one.
+One server, one endpoint (/mcp/), serving both retrieval paths:
+
+  * search_documents        role-based; needs a validated token -> X-Auth-Groups
+  * search_public_documents public-only; usable with no token at all
+
+APIM makes auth *optional* on this route: a request with a bearer token is validated
+and its groups injected; a request without one is passed through anonymously with
+X-Auth-Groups stripped. So both tools are visible to everyone, and the guarantee
+rests entirely on the tools themselves — search_documents FAILS CLOSED to empty when
+no groups are present, and search_public_documents can only ever return public rows.
+
+(Trade-off, chosen deliberately: a single endpoint means an anonymous caller *sees*
+search_documents in tools/list and may call it — it just returns nothing. The
+earlier two-server split hid it instead; this is simpler at the cost of that extra
+layer, so the fail-closed check below must stay exactly right.)
 """
 import os
 from typing import Annotated, Callable
@@ -19,8 +29,7 @@ from auth import resolve_groups
 from embedding import TASK_QUERY, embed_one
 from weaviate_client import COLLECTION
 
-mcp = MCPServer("weaviate-retrieval")  # authenticated: mounted at /mcp
-mcp_public = MCPServer("weaviate-retrieval-public")  # anonymous: mounted at /mcp-public
+mcp = MCPServer("weaviate-retrieval")  # the one retrieval endpoint, mounted at /mcp
 
 # Bounded so a client can't turn one call into a whole-collection scan. Advertised in
 # the tool schema, so a model sees the ceiling rather than discovering it as an error.
@@ -95,8 +104,7 @@ def search_public_documents(query: str, k: TopK = 5) -> list[dict]:
     )
 
 
-# Registered explicitly rather than by decorator so the one security-critical fact —
-# which tools each transport exposes — is visible in a single place.
+# Both tools on the one server. search_public_documents takes no Context, so it has no
+# header to be widened by; search_documents is the only one that reads authorization.
 mcp.tool()(search_documents)
 mcp.tool()(search_public_documents)
-mcp_public.tool()(search_public_documents)

@@ -27,13 +27,10 @@ locals {
   mcp_methods = ["POST", "GET", "DELETE"]
 
   ops = merge(
-    # Authenticated retrieval. Both search tools live here.
+    # The one retrieval endpoint. Auth is optional here (see pol-mcp): a token gets
+    # role-based search, no token gets public-only. Both tools live on this route.
     { for m in local.mcp_methods : "mcp-${lower(m)}" => {
       method = m, url = "/mcp/", policy = "mcp"
-    } },
-    # Anonymous retrieval. This transport carries only search_public_documents.
-    { for m in local.mcp_methods : "mcp-public-${lower(m)}" => {
-      method = m, url = "/mcp-public/", policy = "mcp-public"
     } },
     # The one non-MCP door: ingest takes pre-computed vectors over REST.
     { ingest = { method = "POST", url = "/ingest", policy = "ingest" } },
@@ -43,10 +40,10 @@ locals {
     mcp = {
       tenant_id  = data.azurerm_client_config.current.tenant_id
       api_app_id = azuread_application.api.client_id
-      calls      = var.rate_limit_retrieve
-    }
-    mcp-public = {
-      calls = var.rate_limit_public
+      # Two limits in one policy: authenticated calls are counted per user, anonymous
+      # calls per IP on a stricter number (see the <choose> in pol-mcp).
+      retrieve_calls = var.rate_limit_retrieve
+      public_calls   = var.rate_limit_public
     }
     ingest = {
       tenant_id  = data.azurerm_client_config.current.tenant_id

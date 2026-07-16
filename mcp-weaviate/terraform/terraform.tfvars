@@ -38,9 +38,9 @@ apim_publisher_name  = "MCP-Weaviate"
 apim_publisher_email = "you@example.com" # << CHANGE
 
 # --- Per-endpoint rate limits (calls per 60s) ---
-rate_limit_retrieve = 100 # authenticated MCP (/mcp/), per user
+rate_limit_retrieve = 100 # /mcp/ WITH a token, per user
 rate_limit_ingest   = 20  # authenticated + Ingest.Write, per user
-rate_limit_public   = 10  # UNAUTHENTICATED MCP (/mcp-public/), per IP (stricter)
+rate_limit_public   = 10  # /mcp/ with NO token (anonymous), per IP (stricter)
 
 # --- Network posture toggle ---
 # false (default) = dev/test: APIM Developer + MCP externally reachable so a single

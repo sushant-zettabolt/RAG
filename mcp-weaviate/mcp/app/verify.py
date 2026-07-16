@@ -1,7 +1,8 @@
 """Smoke test for the local stack. Exits non-zero on the first failure.
 
-Retrieval is MCP-only, so every read check drives the real protocol client against
-one of the two transports: /mcp/ (authenticated) and /mcp-public/ (anonymous).
+Retrieval is MCP-only through the single /mcp/ endpoint, so every read check drives
+the real protocol client against it: with a group header (authenticated) and without
+one (anonymous).
 """
 import asyncio
 import os
@@ -38,7 +39,7 @@ def rest_checks():
         check(f"REST {path} is gone (retrieval is MCP-only)", code == 404, code)
 
 
-async def mcp_checks():
+async def authenticated_checks():
     async with client("/mcp/", FINANCE) as c:
         names = {t.name for t in (await c.list_tools()).tools}
         check("MCP /mcp/ lists both search tools",
@@ -46,46 +47,38 @@ async def mcp_checks():
 
         r = await c.call_tool("search_documents", {"query": "Q3 report", "k": 3})
         rows = r.structured_content["result"]
-        check("MCP search_documents as Finance sees the finance doc",
+        check("search_documents as Finance sees the finance doc",
               any(x.get("department") == "Finance" for x in rows), rows)
 
         r = await c.call_tool("search_documents", {"query": "Legal contract review notes.", "k": 3})
         rows = r.structured_content["result"]
-        check("MCP search_documents as Finance never leaks Legal",
+        check("search_documents as Finance never leaks Legal",
               all(x.get("department") != "Legal" for x in rows), rows)
 
         r = await c.call_tool("search_public_documents", {"query": "Finance Q3 internal report.", "k": 3})
         rows = r.structured_content["result"]
-        check("MCP search_public_documents ignores a spoofed group header",
+        check("search_public_documents ignores a spoofed group header",
               all(x.get("department") != "Finance" for x in rows), rows)
 
+
+async def anonymous_checks():
+    # No group header — the anonymous path APIM produces by stripping X-Auth-Groups.
     async with client("/mcp/") as c:
-        r = await c.call_tool("search_documents", {"query": "Q3 report", "k": 3})
-        rows = r.structured_content["result"]
-        check("MCP search_documents with no groups is empty (fail closed)", rows == [], rows)
-
-
-async def public_transport_checks():
-    # The anonymous transport must not carry the authorized tool at all, even when the
-    # caller sends a group header APIM would have stripped.
-    async with client("/mcp-public/", FINANCE) as c:
-        names = {t.name for t in (await c.list_tools()).tools}
-        check("MCP /mcp-public/ exposes only the public tool",
-              names == {"search_public_documents"}, names)
-
         r = await c.call_tool("search_public_documents", {"query": "product pricing overview", "k": 3})
         rows = r.structured_content["result"]
-        check("MCP /mcp-public/ returns only public chunks",
+        check("anonymous search_public_documents returns only public chunks",
               len(rows) >= 1 and all(x.get("department") not in ("Finance", "Legal") for x in rows), rows)
 
+        # Visible and callable on the shared endpoint, but must yield nothing.
         r = await c.call_tool("search_documents", {"query": "Q3 report", "k": 3})
-        check("MCP /mcp-public/ refuses search_documents", r.is_error, r.content)
+        rows = r.structured_content["result"]
+        check("anonymous search_documents is empty (fail closed)", rows == [], rows)
 
 
 print(f"provider={provider()} dim={dim()}\n")
 rest_checks()
-asyncio.run(mcp_checks())
-asyncio.run(public_transport_checks())
+asyncio.run(authenticated_checks())
+asyncio.run(anonymous_checks())
 
 if failures:
     print(f"\n{len(failures)} check(s) failed")

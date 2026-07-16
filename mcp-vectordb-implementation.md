@@ -13,8 +13,9 @@
 >
 > What changed most since this was written:
 > - It specifies REST `/retrieve` and `/public`. **Both are gone.** Retrieval is
->   MCP-only, over two transports (`/mcp/` authenticated, `/mcp-public/` anonymous).
->   `/ingest` is the only REST route left.
+>   MCP-only, on a single `/mcp/` endpoint where authentication is optional — a token
+>   gets role-based results, no token gets public ones. `/ingest` and `/health` are
+>   the only REST routes left.
 > - It has no MCP protocol implementation at all — despite the name, it describes a
 >   plain FastAPI service that no MCP client could connect to.
 > - Queries are embedded server-side (Jina) rather than supplied as vectors by callers.
