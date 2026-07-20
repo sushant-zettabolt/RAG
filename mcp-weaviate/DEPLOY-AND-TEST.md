@@ -1,0 +1,118 @@
+# Deploy & Test — MCP Weaviate (per-group RBAC + WorkOS OAuth)
+
+Self-contained runbook. Branch `feat/mcp-oauth-entra-bridge`.
+
+## Where things stand
+- **Per-group RBAC** (`feat/per-group-tool-rbac`, merged into this branch): one MCP mount +
+  single tool per security group (`/mcp/UG1/`…`/mcp/UG4/`) plus `/mcp/public/`. APIM
+  enforces 401/403 per group. 31 local tests + verify.py pass.
+- **WorkOS OAuth** (this branch, Phase 1+2): real browser-SSO login via WorkOS AuthKit
+  (federates SSO+SCIM to Entra), gated behind `var.workos_issuer`. `terraform validate`
+  passes with OAuth off and on. **Not deploy-verified yet** (no local APIM).
+- Related docs: `DESIGN-per-group-tools.md`, `DESIGN-oauth-workos.md`, `WORKOS-SETUP.md`,
+  `ARCHITECTURE.md`.
+
+Two deploy modes, same code, chosen by whether `workos_issuer` is set:
+- **Path A** — deploy now, manual Entra bearer tokens (no WorkOS).
+- **Path B** — real WorkOS SSO login (needs `WORKOS-SETUP.md` done first).
+
+---
+
+## Prerequisites (both paths)
+```bash
+az login                              # run interactively:  ! az login
+export TF_VAR_jina_api_key='jina_...' # REQUIRED; never in terraform.tfvars (it's committed)
+cd /root/mcp-rag/mcp-weaviate
+```
+> ⚠️ First `make deploy` provisions APIM Developer — **~30–45 min**, ~$50/mo (budget alert
+> wired). Not a fast loop. `make plan` is free/instant — always eyeball it first.
+
+---
+
+## Path A — deploy now, no WorkOS (Entra bearer tokens)
+`workos_issuer` stays empty (default) → no OAuth resources, per-group RBAC with tokens.
+
+```bash
+make plan       # expect: 16 APIM ops, 5 mounts, GROUP_MAP set, NO oauth resources
+make deploy     # terraform apply -auto-approve (~30-45 min first time) — YOU run this
+```
+Identity + token:
+```bash
+terraform -chdir=terraform output security_group_ids   # -> assign your user to mcpwv-UG1 in Entra
+API=$(terraform -chdir=terraform output -raw api_app_id)
+APIM=$(terraform -chdir=terraform output -raw apim_gateway_url)
+az account get-access-token --resource "api://$API" --query accessToken -o tsv
+# paste the token into https://jwt.ms and confirm it has a `groups` claim with UG1's object id
+```
+Register + test in Claude Code:
+```bash
+claude mcp add --transport http ug1 "$APIM/mcp/UG1/" --header "Authorization: Bearer <token>"
+claude mcp add --transport http pub "$APIM/mcp/public/"
+claude mcp list        # expect ✓ Connected
+```
+| Call | Expect |
+|---|---|
+| `UG1` tool, member of UG1 | **200** (results, or `[]` until UG1 docs ingested — see Data note) |
+| `UG1` tool, member of UG2 only | **403** at APIM |
+| `UG1` tool, no/expired token | **401** at APIM |
+| `public` tool, no token | **200** public docs |
+
+Caveat: bearer tokens expire ~60–90 min; re-mint and re-add. This is the "manual" flow
+WorkOS (Path B) replaces.
+
+---
+
+## Path B — real WorkOS SSO login
+1. **Do `WORKOS-SETUP.md` first** — WorkOS staging tenant + Entra **SSO + SCIM** + a
+   `groups` claim (array of `security_groups` names like `["UG1"]`) + enable DCR. Paste a
+   decoded token to confirm the claim shape before deploying.
+2. Add to `terraform/terraform.tfvars`:
+   ```hcl
+   workos_issuer      = "https://<tenant>.authkit.app"
+   workos_audience    = "<your MCP resource audience>"
+   oauth_groups_claim = "groups"
+   ```
+3. Deploy:
+   ```bash
+   make plan     # now: /.well-known/oauth-protected-resource + pol-group-workos + GROUP_MAP cleared
+   make deploy
+   ```
+4. Register with **no header** — Claude discovers the login:
+   ```bash
+   APIM=$(terraform -chdir=terraform output -raw apim_gateway_url)
+   claude mcp add --transport http ug1 "$APIM/mcp/UG1/"
+   ```
+| Step | Expect |
+|---|---|
+| first use after add | 401 → Claude fetches metadata → **opens browser → WorkOS → Entra SSO (once)** |
+| after login | tokens stored; **subsequent use needs no login** (silent refresh) |
+| UG1 user → `UG1` / `UG2` | **200** / **403** |
+| `claude mcp list` | ✓ Connected, no header configured |
+
+If the deployed token's group claim isn't `groups: ["UG1"]` (e.g. GUIDs or `mcpwv-UG1`):
+one-line fix — set `oauth_groups_claim`, and if values are GUIDs keep `GROUP_MAP` instead
+of clearing it (`DESIGN-oauth-workos.md` §6). Send me the decoded token.
+
+---
+
+## Data note (so 200s aren't empty)
+Cloud Weaviate starts empty; `seed.py` is local-only. Ingest UG-tagged docs via APIM
+(needs an `Ingest.Write` app-role token):
+```bash
+curl -X POST "$APIM/ingest" -H "Authorization: Bearer <ingest-token>" \
+  -H 'Content-Type: application/json' \
+  -d '{"items":[{"content":"UG1 quarterly report","vector":[/*1024 floats*/],"securityGroups":["UG1"],"department":"UG1"}]}'
+```
+You do **not** need data to validate RBAC — the **401 vs 403 vs 200** distinction is the
+test and works on an empty DB.
+
+## Local sanity (no Azure)
+```bash
+make local-up && make verify && make test   # 31 tests; per-group mounts on localhost:8090
+make local-down
+```
+
+## Teardown (stops the meter)
+```bash
+make destroy
+```
