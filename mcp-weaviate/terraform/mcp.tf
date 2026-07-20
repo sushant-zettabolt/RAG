@@ -101,6 +101,13 @@ resource "azurerm_container_app" "mcp" {
         name  = "GROUP_MAP"
         value = join(",", [for name, g in azuread_group.security : "${g.object_id}=${name}"])
       }
+      # The groups that each get their own /mcp/<group>/ mount + single-tool server.
+      # Same source as GROUP_MAP and the APIM operations, so all three stay in lockstep:
+      # add a name to var.security_groups and a mount, an op set, and a policy follow.
+      env {
+        name  = "MCP_GROUPS"
+        value = join(",", var.security_groups)
+      }
       # The MCP tools embed the caller's query at request time. Without these the
       # service defaults to jina with no key and every search 500s — the container
       # still reports healthy, so it fails only when someone tries to use it.

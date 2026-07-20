@@ -1,20 +1,22 @@
-"""The MCP surface — the only way in from the internet, apart from REST /ingest.
+"""The MCP surface — the only read path from the internet, apart from REST /ingest.
 
-One server, one endpoint (/mcp/), serving both retrieval paths:
+Per-group tools (image_spec.png §5). Instead of one /mcp/ endpoint serving both a
+role-based and a public tool, there is now ONE MCP server per security group plus one
+public server, each mounted at its own path and advertising exactly ONE tool:
 
-  * search_documents        role-based; needs a validated token -> X-Auth-Groups
-  * search_public_documents public-only; usable with no token at all
+  * /mcp/public/  -> tool `public`    public-only; usable with no token at all
+  * /mcp/<group>/ -> tool `<group>`   group-scoped; needs a token proving membership
 
-APIM makes auth *optional* on this route: a request with a bearer token is validated
-and its groups injected; a request without one is passed through anonymously with
-X-Auth-Groups stripped. So both tools are visible to everyone, and the guarantee
-rests entirely on the tools themselves — search_documents FAILS CLOSED to empty when
-no groups are present, and search_public_documents can only ever return public rows.
+Why per-group: the spec wants a real 401/403 for the wrong group, and only a gateway
+can return those — but a gateway can gate on the URL, not on a tool name buried in the
+JSON-RPC body. Putting the group in the path (one tool = one mount = one path) is what
+lets APIM answer 401/403 before Python runs. See DESIGN-per-group-tools.md §2.
 
-(Trade-off, chosen deliberately: a single endpoint means an anonymous caller *sees*
-search_documents in tools/list and may call it — it just returns nothing. The
-earlier two-server split hid it instead; this is simpler at the cost of that extra
-layer, so the fail-closed check below must stay exactly right.)
+Defense in depth: APIM already proves membership before routing to /mcp/<group>/, but
+each group tool re-checks resolve_groups and FAILS CLOSED to empty if the caller's
+resolved groups don't include its own group. That covers a caller who reaches the
+container app directly inside the VNet (bypassing APIM), and it is the ONLY enforcement
+locally, where there is no APIM. It costs one membership test. See DESIGN §7.2.
 """
 import os
 from typing import Annotated, Callable
@@ -28,8 +30,6 @@ from weaviate.classes.query import Filter
 from auth import resolve_groups
 from embedding import TASK_QUERY, embed_one
 from weaviate_client import COLLECTION
-
-mcp = MCPServer("weaviate-retrieval")  # the one retrieval endpoint, mounted at /mcp
 
 # Bounded so a client can't turn one call into a whole-collection scan. Advertised in
 # the tool schema, so a model sees the ceiling rather than discovering it as an error.
@@ -53,6 +53,16 @@ def transport_security() -> TransportSecuritySettings:
     return TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
 
+def mcp_groups() -> list[str]:
+    """The security groups that each get their own tool + mount — one server apiece.
+
+    Cloud: terraform sets MCP_GROUPS = join(",", var.security_groups). Local: the
+    docker-compose default matches the seeded data. A name here needs matching docs
+    (tagged with it in securityGroups) or its tool just returns nothing.
+    """
+    return [g.strip() for g in os.getenv("MCP_GROUPS", "").split(",") if g.strip()]
+
+
 def _groups(ctx: Context) -> list[str]:
     # X-Auth-Groups is injected by APIM from a validated token and carries Entra group
     # object IDs; resolve_groups maps them to the names documents are tagged with and
@@ -71,40 +81,68 @@ def _search(query: str, filters, properties: list[str], k: int) -> list[dict]:
     return [dict(o.properties) for o in res.objects]
 
 
-def search_documents(query: str, ctx: Context, k: TopK = 5) -> list[dict]:
-    """Search internal document chunks the caller is authorized to read.
+def _make_group_tool(group: str) -> Callable:
+    """A single group's search tool. Its name IS the group name, so the server it lives
+    on advertises exactly one tool and a mismatched params.name has no handler."""
 
-    Use this when answering a question that depends on internal company documents
-    (reports, contracts, policies). Results are restricted to the caller's security
-    groups; chunks they cannot read are never returned.
-    """
-    groups = _groups(ctx)
-    if not groups:
-        return []  # FAIL CLOSED: no authorization context => nothing
-    return _search(
-        query,
-        Filter.by_property("securityGroups").contains_any(groups),
-        ["content", "department", "projects", "sensitivityLabel"],
-        k,
+    def search(query: str, ctx: Context, k: TopK = 5) -> list[dict]:
+        # In cloud APIM already returned 403 for a non-member before routing here, so
+        # this only ever runs for a member. The re-check catches a direct VNet caller
+        # who skipped APIM, and is the sole gate locally. Fail closed to empty.
+        if group not in _groups(ctx):
+            return []
+        return _search(
+            query,
+            Filter.by_property("securityGroups").contains_any([group]),
+            ["content", "department", "projects", "sensitivityLabel"],
+            k,
+        )
+
+    search.__name__ = group
+    search.__qualname__ = group
+    search.__doc__ = (
+        f"Search internal document chunks readable by the {group} security group.\n\n"
+        f"    Only callers who are members of {group} get results; everyone else gets an\n"
+        f"    empty list. Results are restricted to chunks tagged for {group}."
     )
+    return search
 
 
-def search_public_documents(query: str, k: TopK = 5) -> list[dict]:
-    """Search only publicly-readable document chunks.
+def _make_public_tool() -> Callable:
+    def public(query: str, k: TopK = 5) -> list[dict]:
+        """Search only publicly-readable document chunks.
 
-    Use this for questions that need no authorization context, or when the caller is
-    anonymous. Never returns internal content, regardless of who is asking.
+        Use this for questions that need no authorization context, or when the caller
+        is anonymous. Never returns internal content, regardless of who is asking.
+        """
+        # Takes no Context: there is no header this tool could be widened by.
+        return _search(
+            query,
+            Filter.by_property("isPublic").equal(True),  # hard-coded, fail closed
+            ["content", "department"],
+            k,
+        )
+
+    return public
+
+
+def build_servers() -> dict[str, MCPServer]:
+    """One single-tool MCP server per mount: `public` plus one per MCP_GROUPS entry.
+
+    Keyed by mount name (the path segment under /mcp/). Each server advertises exactly
+    one tool, so a call to /mcp/UG1/ carrying params.name="UG2" dies at registry lookup
+    — that server has no UG2 handler. The naming convention is not the gate; the
+    per-server registry is. See DESIGN §7.4.
     """
-    # Takes no Context: there is no header this tool could be widened by.
-    return _search(
-        query,
-        Filter.by_property("isPublic").equal(True),  # hard-coded, fail closed
-        ["content", "department"],
-        k,
-    )
+    servers: dict[str, MCPServer] = {}
 
+    pub = MCPServer("weaviate-public")
+    pub.tool()(_make_public_tool())
+    servers["public"] = pub
 
-# Both tools on the one server. search_public_documents takes no Context, so it has no
-# header to be widened by; search_documents is the only one that reads authorization.
-mcp.tool()(search_documents)
-mcp.tool()(search_public_documents)
+    for group in mcp_groups():
+        srv = MCPServer(f"weaviate-{group}")
+        srv.tool()(_make_group_tool(group))
+        servers[group] = srv
+
+    return servers

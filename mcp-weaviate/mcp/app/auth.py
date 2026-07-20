@@ -1,7 +1,7 @@
 """Turns X-Auth-Groups into the logical group names documents are tagged with.
 
 Entra's `groups` claim carries group *object IDs* (GUIDs), but securityGroups on a
-DocumentChunk holds readable names ("Finance"). GROUP_MAP bridges the two — without it
+DocumentChunk holds readable names ("UG1"). GROUP_MAP bridges the two — without it
 the cloud filter compares GUIDs against names and matches nothing, so every authorized
 caller silently gets zero results.
 """
@@ -28,6 +28,6 @@ def resolve_groups(raw_header: str | None) -> list[str]:
     if not mapping:
         # Local dev: no APIM, so the header already carries logical names.
         return claimed
-    # Cloud: only mapped GUIDs count. Anything else — including a literal "Finance" from
+    # Cloud: only mapped GUIDs count. Anything else — including a literal "UG1" from
     # a caller who reached the container app directly — is dropped rather than trusted.
     return [mapping[g] for g in claimed if g in mapping]

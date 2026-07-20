@@ -28,27 +28,26 @@ def base_url(env):
 
 @pytest.fixture(scope="session")
 def auth(env):
-    """auth("finance" | "legal" | "none" | "ingest") -> headers dict for that role.
+    """auth(<group> | "none" | "ingest") -> headers dict for that caller.
 
-    In local/header mode this fabricates X-Auth-Groups directly (there's no APIM
-    locally to derive it from a token). In prod/bearer mode it looks up a real
-    Entra JWT from config.yaml and skips the test if that token isn't configured.
+    A role that is a group name ("UG1"…) means "a caller who is a member of that group".
+    In local/header mode this fabricates X-Auth-Groups directly — the value is just the
+    group name, since resolve_groups passes names through when there's no GROUP_MAP.
+    In prod/bearer mode it looks up a real Entra JWT (bearer_token_<group>) from
+    config.yaml and skips the test if that token isn't configured.
     """
     def _make(role):
         if env["auth_mode"] == "header":
-            return {
-                "finance": {"X-Auth-Groups": env["finance_groups"]},
-                "legal": {"X-Auth-Groups": env["legal_groups"]},
-                "none": {},
-                "ingest": {"X-Ingest-Role": env["ingest_role_header"]},
-            }[role]
+            if role == "none":
+                return {}
+            if role == "ingest":
+                return {"X-Ingest-Role": env["ingest_role_header"]}
+            return {"X-Auth-Groups": role}  # role IS the group name locally
 
         token_key = {
-            "finance": "bearer_token_finance",
-            "legal": "bearer_token_legal",
             "none": "bearer_token_no_groups",
             "ingest": "bearer_token_ingest",
-        }[role]
+        }.get(role, f"bearer_token_{role.lower()}")
         token = env.get(token_key)
         if not token:
             pytest.skip(f"prod bearer token '{token_key}' not set in tests/config.yaml")

@@ -1,12 +1,14 @@
-"""Hosts the MCP endpoint and REST /ingest + /health.
+"""Hosts the MCP endpoints and REST /ingest + /health.
 
-Retrieval is MCP-only, through the single /mcp/ endpoint (both the role-based and the
-public tools live there), so the RBAC filter lives in exactly one place. Ingest and
+Retrieval is MCP-only, but split across one endpoint per security group plus a public
+one (/mcp/<group>/, /mcp/public/). Each is its own single-tool MCP server, so the group
+being addressed lives in the URL where APIM can gate it — that is what lets the gateway
+return a real 401/403 for the wrong group. See DESIGN-per-group-tools.md §2. Ingest and
 health stay REST — ingest takes pre-computed vectors and is gated on the Ingest.Write
 role at APIM; health is an internal probe.
 """
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, Header, HTTPException
@@ -18,6 +20,8 @@ from embedding import dim, validate_config
 from weaviate_client import COLLECTION, connect_with_retry, ensure_schema
 
 _client = None
+# One single-tool MCP server per group + a public one, built once from MCP_GROUPS.
+_servers = mcp_server.build_servers()
 
 
 @asynccontextmanager
@@ -30,9 +34,12 @@ async def _lifespan(app: FastAPI):
     _client = connect_with_retry()
     try:
         ensure_schema(_client)
-        # Mounting an MCP app bypasses its own lifespan, so the session manager must
-        # be entered here or the first request raises "Task group is not initialized".
-        async with mcp_server.mcp.session_manager.run():
+        # Mounting an MCP app bypasses its own lifespan, so each server's session
+        # manager must be entered here or its first request raises "Task group is not
+        # initialized". N mounts -> N managers, unwound in reverse by the stack.
+        async with AsyncExitStack() as stack:
+            for srv in _servers.values():
+                await stack.enter_async_context(srv.session_manager.run())
             yield
     finally:
         _client.close()
@@ -41,13 +48,16 @@ async def _lifespan(app: FastAPI):
 app = FastAPI(title="MCP Weaviate Retrieval Service", lifespan=_lifespan)
 
 mcp_server.set_client_provider(lambda: _client)
-app.mount(
-    "/mcp",
-    mcp_server.mcp.streamable_http_app(
-        streamable_http_path="/",
-        transport_security=mcp_server.transport_security(),
-    ),
-)
+# One mount per server: /mcp/public/, /mcp/<group>/. The path segment is the group APIM
+# gates on, so a member of one group cannot reach another group's mount with a 200.
+for _name, _srv in _servers.items():
+    app.mount(
+        f"/mcp/{_name}",
+        _srv.streamable_http_app(
+            streamable_http_path="/",
+            transport_security=mcp_server.transport_security(),
+        ),
+    )
 
 
 class IngestItem(BaseModel):

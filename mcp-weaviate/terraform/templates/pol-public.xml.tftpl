@@ -1,0 +1,20 @@
+<!-- The public retrieval mount (/mcp/public/). No token, ever: this is the anonymous
+     branch of the old pol-mcp, now a policy of its own. Stricter per-IP rate limit plus
+     a daily ceiling, and any X-Auth-Groups a caller tried to assert is dropped so the
+     public tool cannot be widened. -->
+<policies>
+  <inbound>
+    <base />
+    <rate-limit-by-key calls="${public_calls}" renewal-period="60" counter-key="@(context.Request.IpAddress)" />
+    <quota-by-key calls="500" renewal-period="86400" counter-key="@(context.Request.IpAddress)" />
+    <!-- No token means no authorization: drop any X-Auth-Groups a caller sent. The
+         public tool takes no Context, but strip it anyway as defense in depth. -->
+    <set-header name="X-Auth-Groups" exists-action="delete" />
+    <set-header name="Authorization" exists-action="delete" />
+  </inbound>
+  <backend>
+    <!-- SSE on GET — see pol-group.xml.tftpl. -->
+    <forward-request buffer-response="false" />
+  </backend>
+  <outbound><base /></outbound>
+</policies>

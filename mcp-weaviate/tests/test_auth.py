@@ -7,41 +7,41 @@ the group object IDs a real Entra token carries.
 import pytest
 from auth import group_map, resolve_groups
 
-FIN = "8f4a1c2e-0000-0000-0000-000000000001"
-LEG = "9b2c3d4e-0000-0000-0000-000000000002"
+UG1 = "8f4a1c2e-0000-0000-0000-000000000001"
+UG2 = "9b2c3d4e-0000-0000-0000-000000000002"
 
 
 def test_no_map_passes_names_through(monkeypatch):
     monkeypatch.delenv("GROUP_MAP", raising=False)
-    assert resolve_groups("Finance,Legal") == ["Finance", "Legal"]
+    assert resolve_groups("UG1,UG2") == ["UG1", "UG2"]
 
 
 def test_map_translates_guids_to_names(monkeypatch):
     # The bug this exists to prevent: unmapped, these GUIDs reach contains_any() and
     # match no document, so an authorized caller silently gets nothing.
-    monkeypatch.setenv("GROUP_MAP", f"{FIN}=Finance,{LEG}=Legal")
-    assert resolve_groups(f"{FIN},{LEG}") == ["Finance", "Legal"]
+    monkeypatch.setenv("GROUP_MAP", f"{UG1}=UG1,{UG2}=UG2")
+    assert resolve_groups(f"{UG1},{UG2}") == ["UG1", "UG2"]
 
 
 def test_map_drops_unmapped_guid(monkeypatch):
-    monkeypatch.setenv("GROUP_MAP", f"{FIN}=Finance")
-    assert resolve_groups(f"{FIN},{LEG}") == ["Finance"]
+    monkeypatch.setenv("GROUP_MAP", f"{UG1}=UG1")
+    assert resolve_groups(f"{UG1},{UG2}") == ["UG1"]
 
 
 def test_map_rejects_spoofed_group_name(monkeypatch):
     # A caller reaching the container app directly sends the name rather than a GUID.
     # With a map configured it isn't a known key, so it's dropped instead of honored.
-    monkeypatch.setenv("GROUP_MAP", f"{FIN}=Finance")
-    assert resolve_groups("Finance") == []
+    monkeypatch.setenv("GROUP_MAP", f"{UG1}=UG1")
+    assert resolve_groups("UG1") == []
 
 
 def test_surrounding_whitespace_is_ignored(monkeypatch):
-    monkeypatch.setenv("GROUP_MAP", f" {FIN} = Finance ")
-    assert resolve_groups(f"  {FIN} ,  ") == ["Finance"]
+    monkeypatch.setenv("GROUP_MAP", f" {UG1} = UG1 ")
+    assert resolve_groups(f"  {UG1} ,  ") == ["UG1"]
 
 
 def test_empty_header_fails_closed(monkeypatch):
-    monkeypatch.setenv("GROUP_MAP", f"{FIN}=Finance")
+    monkeypatch.setenv("GROUP_MAP", f"{UG1}=UG1")
     assert resolve_groups("") == []
     assert resolve_groups(None) == []
 

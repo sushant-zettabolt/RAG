@@ -26,31 +26,51 @@ locals {
   # routing and the same policy, or the transport half-works.
   mcp_methods = ["POST", "GET", "DELETE"]
 
-  ops = merge(
-    # The one retrieval endpoint. Auth is optional here (see pol-mcp): a token gets
-    # role-based search, no token gets public-only. Both tools live on this route.
-    { for m in local.mcp_methods : "mcp-${lower(m)}" => {
-      method = m, url = "/mcp/", policy = "mcp"
-    } },
-    # The one non-MCP door: ingest takes pre-computed vectors over REST.
-    { ingest = { method = "POST", url = "/ingest", policy = "ingest" } },
-  )
-
-  policy_vars = {
-    mcp = {
-      tenant_id  = data.azurerm_client_config.current.tenant_id
-      api_app_id = azuread_application.api.client_id
-      # Two limits in one policy: authenticated calls are counted per user, anonymous
-      # calls per IP on a stricter number (see the <choose> in pol-mcp).
-      retrieve_calls = var.rate_limit_retrieve
-      public_calls   = var.rate_limit_public
-    }
-    ingest = {
-      tenant_id  = data.azurerm_client_config.current.tenant_id
-      api_app_id = azuread_application.api.client_id
-      calls      = var.rate_limit_ingest
+  # One retrieval mount per security group, each with its OWN 401/403 gate. Auth is
+  # MANDATORY here (unlike the old single /mcp/): a missing token is 401, and a token
+  # whose groups claim lacks THIS group's object ID is 403. group × verb operations,
+  # every operation's policy carrying its own group's GUID so pol-group can check it.
+  group_ops = {
+    for pair in setproduct(var.security_groups, local.mcp_methods) :
+    "mcp-${lower(pair[0])}-${lower(pair[1])}" => {
+      method = pair[1]
+      url    = "/mcp/${pair[0]}/"
+      policy = "group"
+      vars = {
+        tenant_id       = data.azurerm_client_config.current.tenant_id
+        api_app_id      = azuread_application.api.client_id
+        group_object_id = azuread_group.security[pair[0]].object_id
+        calls           = var.rate_limit_retrieve
+      }
     }
   }
+
+  # The public mount: no token at all, stricter per-IP limit plus a daily ceiling.
+  public_ops = {
+    for m in local.mcp_methods : "mcp-public-${lower(m)}" => {
+      method = m
+      url    = "/mcp/public/"
+      policy = "public"
+      vars   = { public_calls = var.rate_limit_public }
+    }
+  }
+
+  # The one non-MCP door: ingest takes pre-computed vectors over REST.
+  ingest_ops = {
+    ingest = {
+      method = "POST"
+      url    = "/ingest"
+      policy = "ingest"
+      vars = {
+        tenant_id  = data.azurerm_client_config.current.tenant_id
+        api_app_id = azuread_application.api.client_id
+        calls      = var.rate_limit_ingest
+      }
+    }
+  }
+
+  # (groups × 3 verbs) + (public × 3 verbs) + ingest. For 4 groups that is 16 ops.
+  ops = merge(local.group_ops, local.public_ops, local.ingest_ops)
 }
 
 resource "azurerm_api_management_api_operation" "op" {
@@ -72,6 +92,6 @@ resource "azurerm_api_management_api_operation_policy" "op" {
   operation_id        = azurerm_api_management_api_operation.op[each.key].operation_id
   xml_content = templatefile(
     "${path.module}/templates/pol-${each.value.policy}.xml.tftpl",
-    local.policy_vars[each.value.policy],
+    each.value.vars,
   )
 }

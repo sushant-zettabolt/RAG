@@ -1,0 +1,53 @@
+<!-- One security group's retrieval mount (/mcp/<group>/). Auth is MANDATORY here, and
+     this is where every status code in the spec is decided — before the request ever
+     reaches Python:
+
+       * no / invalid / expired token           -> 401 (validate-jwt, unwrapped)
+       * valid token, groups claim lacks THIS
+         group's object ID                       -> 403 (the membership check below)
+       * valid token, member of this group       -> forwarded, X-Auth-Groups injected
+
+     Escaped &quot; are C# expressions inside XML attributes: a literal " would end the
+     attribute and APIM would reject the policy. -->
+<policies>
+  <inbound>
+    <base />
+    <!-- Unwrapped, not inside a <choose>: a missing token is 401, never a fall-through
+         to anonymous access. This is pol-ingest.xml.tftpl's posture. -->
+    <validate-jwt header-name="Authorization" failed-validation-httpcode="401"
+        output-token-variable-name="jwt">
+      <openid-config url="https://login.microsoftonline.com/${tenant_id}/v2.0/.well-known/openid-configuration" />
+      <audiences><audience>api://${api_app_id}</audience></audiences>
+      <issuers><issuer>https://sts.windows.net/${tenant_id}/</issuer></issuers>
+    </validate-jwt>
+    <!-- The per-group gate. Structurally identical to the Ingest.Write role check in
+         pol-ingest, but against the groups claim: forbidden unless it carries THIS
+         mount's group object ID. Phrased with an early return to avoid && in XML. -->
+    <choose>
+      <when condition="@{
+          var jwt = (Jwt)context.Variables[&quot;jwt&quot;];
+          if (!jwt.Claims.ContainsKey(&quot;groups&quot;)) { return true; }
+          return !jwt.Claims[&quot;groups&quot;].Contains(&quot;${group_object_id}&quot;);
+      }">
+        <return-response><set-status code="403" reason="Forbidden" /></return-response>
+      </when>
+    </choose>
+    <!-- Per user, not per IP: an IP counter throttles a whole NAT'd office as one
+         caller and lets one user burn the limit for everyone behind it. -->
+    <rate-limit-by-key calls="${calls}" renewal-period="60"
+        counter-key="@(((Jwt)context.Variables[&quot;jwt&quot;]).Subject ?? context.Request.IpAddress)" />
+    <!-- override, not append: a client-supplied X-Auth-Groups never survives. The tool
+         re-checks membership from this, so it must come only from the validated token. -->
+    <set-header name="X-Auth-Groups" exists-action="override">
+      <value>@{ var jwt=(Jwt)context.Variables["jwt"];
+        return jwt.Claims.ContainsKey("groups") ? string.Join(",", jwt.Claims["groups"]) : ""; }</value>
+    </set-header>
+    <set-header name="Authorization" exists-action="delete" />
+  </inbound>
+  <backend>
+    <!-- MCP Streamable HTTP answers GET with an SSE stream. Buffering it would hold the
+         response until the stream closed, so the transport would appear to hang. -->
+    <forward-request buffer-response="false" />
+  </backend>
+  <outbound><base /></outbound>
+</policies>

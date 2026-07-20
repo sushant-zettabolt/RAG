@@ -37,10 +37,16 @@ apim_sku             = "Developer_1" # 💰 ~$50/mo, NO SLA. Prod: "Premium_1" ~
 apim_publisher_name  = "MCP-Weaviate"
 apim_publisher_email = "you@example.com" # << CHANGE
 
+# --- Per-group tools (image_spec.png §5) ---
+# One /mcp/<group>/ mount + single-tool MCP server + APIM operation set + 401/403 policy
+# per name here. Also the securityGroups documents are tagged with and the Entra groups
+# created in identity.tf. Add a name and the whole surface expands from this one list.
+security_groups = ["UG1", "UG2", "UG3", "UG4"]
+
 # --- Per-endpoint rate limits (calls per 60s) ---
-rate_limit_retrieve = 100 # /mcp/ WITH a token, per user
+rate_limit_retrieve = 100 # each /mcp/<group>/ WITH a valid token, per user
 rate_limit_ingest   = 20  # authenticated + Ingest.Write, per user
-rate_limit_public   = 10  # /mcp/ with NO token (anonymous), per IP (stricter)
+rate_limit_public   = 10  # /mcp/public/ with NO token (anonymous), per IP (stricter)
 
 # --- Network posture toggle ---
 # false (default) = dev/test: APIM Developer + MCP externally reachable so a single

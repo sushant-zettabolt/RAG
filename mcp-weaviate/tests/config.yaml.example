@@ -9,10 +9,9 @@ local:
   base_url: http://localhost:8090
   # Locally there is no APIM in front of MCP, so tests set X-Auth-Groups
   # directly to simulate the claim APIM would otherwise inject from a
-  # validated Entra JWT. auth_mode "header" tells the tests to do this.
+  # validated Entra JWT. auth_mode "header" tells the tests to do this. The
+  # value is just the group name (UG1…), which resolve_groups passes through.
   auth_mode: header
-  finance_groups: "Finance"
-  legal_groups: "Legal"
   # Only used if local/.env sets ENFORCE_LOCAL_INGEST_ROLE=true.
   ingest_role_header: "Ingest.Write"
 
@@ -23,7 +22,9 @@ prod:
   # tests can't fabricate X-Auth-Groups; they must present real bearer tokens
   # for users/service principals with the right group/role membership.
   auth_mode: bearer
-  bearer_token_finance: ""   # JWT for a user in the "Finance" Entra group
-  bearer_token_legal: ""     # JWT for a user in the "Legal" Entra group
+  bearer_token_ug1: ""       # JWT for a user in the "UG1" Entra group
+  bearer_token_ug2: ""       # JWT for a user in the "UG2" Entra group
+  bearer_token_ug3: ""       # JWT for a user in the "UG3" Entra group
+  bearer_token_ug4: ""       # JWT for a user in the "UG4" Entra group
   bearer_token_no_groups: "" # JWT for a user in no relevant group (fail-closed check)
   bearer_token_ingest: ""    # JWT for a principal with the Ingest.Write app role

@@ -58,11 +58,12 @@ variable "private_networking" {
   type    = bool
   default = false
 }
-# Logical group names that documents carry in securityGroups. One Entra security group
-# is created per name, and GROUP_MAP maps its object ID back to the name.
+# Logical group names that documents carry in securityGroups. One Entra security group,
+# one /mcp/<name>/ mount, one APIM operation set + 401/403 policy, and one GROUP_MAP
+# entry are generated per name. terraform.tfvars sets the deployed value.
 variable "security_groups" {
   type    = list(string)
-  default = ["Finance", "Legal"]
+  default = ["UG1", "UG2", "UG3", "UG4"]
 }
 variable "enable_front_door" {
   type    = bool

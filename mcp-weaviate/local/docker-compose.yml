@@ -35,6 +35,9 @@ services:
       # "<guid>=Name,..." to rehearse the cloud mapping, where APIM injects Entra
       # group object IDs instead. Terraform sets this in Azure.
       GROUP_MAP: ${GROUP_MAP:-}
+      # One /mcp/<group>/ mount + single-tool server per name. Matches the seeded data
+      # (seed.py tags docs UG1..UG4) and var.security_groups in terraform.tfvars.
+      MCP_GROUPS: ${MCP_GROUPS:-UG1,UG2,UG3,UG4}
 
 volumes:
   weaviate_data:
