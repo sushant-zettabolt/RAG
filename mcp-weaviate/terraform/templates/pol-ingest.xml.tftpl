@@ -19,7 +19,7 @@
         <return-response><set-status code="403" reason="Forbidden" /></return-response>
       </when>
     </choose>
-    <!-- Per user, not per IP — see pol-mcp.xml.tftpl. -->
+    <!-- Per user, not per IP — see pol-group.xml.tftpl. -->
     <rate-limit-by-key calls="${calls}" renewal-period="60"
         counter-key="@(((Jwt)context.Variables[&quot;jwt&quot;]).Subject ?? context.Request.IpAddress)" />
     <set-header name="Authorization" exists-action="delete" />
