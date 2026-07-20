@@ -1,0 +1,26 @@
+<!-- RFC 9728 OAuth Protected Resource Metadata. Anonymous, cacheable.
+     When a group mount answers 401 with `WWW-Authenticate: Bearer resource_metadata="<this url>"`,
+     an MCP client (Claude) fetches this document to discover which authorization server to
+     log in through — here, WorkOS (which federates SSO + SCIM to Entra ID). Claude then runs
+     OAuth 2.1 + PKCE against WorkOS and comes back with a bearer token APIM can validate. -->
+<policies>
+  <inbound>
+    <base />
+    <return-response>
+      <set-status code="200" reason="OK" />
+      <set-header name="Content-Type" exists-action="override">
+        <value>application/json; charset=utf-8</value>
+      </set-header>
+      <set-header name="Access-Control-Allow-Origin" exists-action="override">
+        <value>*</value>
+      </set-header>
+      <set-body>{
+  "resource": "${resource}",
+  "authorization_servers": ["${authorization_servers}"],
+  "bearer_methods_supported": ["header"]
+}</set-body>
+    </return-response>
+  </inbound>
+  <backend><base /></backend>
+  <outbound><base /></outbound>
+</policies>

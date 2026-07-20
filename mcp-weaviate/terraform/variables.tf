@@ -78,6 +78,28 @@ variable "log_retention_days" {
   default = 30
 }
 
+# --- MCP Authorization (OAuth via WorkOS AuthKit) ---
+# WorkOS is the OAuth authorization server the MCP client (Claude) logs in through; it
+# federates SSO + SCIM to Entra ID, so the user signs in with their corporate account
+# once and Claude refreshes silently. APIM validates the WorkOS-issued JWT. Fill these
+# from the WorkOS dashboard after the POC (WORKOS-SETUP.md). Empty issuer = OAuth off,
+# nothing OAuth-related deploys, and the existing endpoints are unchanged.
+variable "workos_issuer" {
+  type    = string
+  default = "" # e.g. https://<tenant>.authkit.app  (WorkOS token `iss`)
+}
+variable "workos_audience" {
+  type    = string
+  default = "" # the MCP resource identifier WorkOS mints tokens for (token `aud`)
+}
+# The claim WorkOS maps Entra group membership into. VERIFY against a decoded token in
+# the POC before wiring the per-group check — WorkOS may surface groups as `groups`,
+# a roles array, or org membership depending on how the connection is mapped.
+variable "oauth_groups_claim" {
+  type    = string
+  default = "groups"
+}
+
 variable "budget_amount" { type = number }
 variable "budget_start_date" { type = string }
 variable "budget_contact_emails" { type = list(string) }
