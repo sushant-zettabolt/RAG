@@ -1,0 +1,63 @@
+<!-- One security group's retrieval mount (/mcp/<group>/), WorkOS OAuth variant.
+     Used when var.workos_issuer is set (see oauth.tf / DESIGN-oauth-workos.md).
+
+     Differs from pol-group.xml.tftpl (the Entra-direct variant) in three ways:
+       * validate-jwt trusts WORKOS (issuer/JWKS), not Entra.
+       * a no-token request returns 401 + WWW-Authenticate: resource_metadata=... so the
+         MCP client discovers the authorization server and starts the OAuth/DCR login.
+       * the 403 membership check compares the WorkOS groups claim against this mount's
+         group NAME ("UG1"), not an Entra object-ID GUID.
+
+     CONTRACT (configure WorkOS to match — WORKOS-SETUP.md step 4): the token carries a
+     multi-valued claim `${groups_claim}` whose values are the logical group names in
+     var.security_groups (UG1..UG4). Escaped &quot; are C# strings inside XML attrs. -->
+<policies>
+  <inbound>
+    <base />
+    <!-- No Authorization at all -> 401 that points the client at the metadata doc.
+         This is the response that bootstraps the whole browser-SSO login. -->
+    <choose>
+      <when condition="@(!context.Request.Headers.ContainsKey(&quot;Authorization&quot;))">
+        <return-response>
+          <set-status code="401" reason="Unauthorized" />
+          <set-header name="WWW-Authenticate" exists-action="override">
+            <value>Bearer resource_metadata="${prm_url}"</value>
+          </set-header>
+          <set-body>{ "error": "unauthorized", "error_description": "authentication required" }</set-body>
+        </return-response>
+      </when>
+    </choose>
+    <!-- Present-but-invalid token -> 401 (WorkOS-signed JWTs only). -->
+    <validate-jwt header-name="Authorization" failed-validation-httpcode="401"
+        output-token-variable-name="jwt">
+      <openid-config url="${issuer}/.well-known/openid-configuration" />
+      <audiences><audience>${audience}</audience></audiences>
+      <issuers><issuer>${issuer}</issuer></issuers>
+    </validate-jwt>
+    <!-- Per-group gate: forbidden unless the groups claim carries THIS group's name.
+         Same structure as the Entra variant, but name-based (WorkOS emits names). -->
+    <choose>
+      <when condition="@{
+          var jwt = (Jwt)context.Variables[&quot;jwt&quot;];
+          if (!jwt.Claims.ContainsKey(&quot;${groups_claim}&quot;)) { return true; }
+          return !jwt.Claims[&quot;${groups_claim}&quot;].Contains(&quot;${group_name}&quot;);
+      }">
+        <return-response><set-status code="403" reason="Forbidden" /></return-response>
+      </when>
+    </choose>
+    <rate-limit-by-key calls="${calls}" renewal-period="60"
+        counter-key="@(((Jwt)context.Variables[&quot;jwt&quot;]).Subject ?? context.Request.IpAddress)" />
+    <!-- Inject the resolved group names for the container; override so a client-supplied
+         header never survives. WorkOS emits names, so no GROUP_MAP is needed downstream
+         (mcp.tf clears it when OAuth is on). -->
+    <set-header name="X-Auth-Groups" exists-action="override">
+      <value>@{ var jwt=(Jwt)context.Variables["jwt"];
+        return jwt.Claims.ContainsKey("${groups_claim}") ? string.Join(",", jwt.Claims["${groups_claim}"]) : ""; }</value>
+    </set-header>
+    <set-header name="Authorization" exists-action="delete" />
+  </inbound>
+  <backend>
+    <forward-request buffer-response="false" />
+  </backend>
+  <outbound><base /></outbound>
+</policies>

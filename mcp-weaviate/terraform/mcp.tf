@@ -97,9 +97,14 @@ resource "azurerm_container_app" "mcp" {
       # Maps the Entra group object IDs APIM puts in X-Auth-Groups onto the names
       # documents are tagged with. Set => only these IDs are honored, so a group name
       # sent straight to the container app (bypassing APIM) is dropped, not trusted.
+      #
+      # Cleared when OAuth (WorkOS) is on: the WorkOS token carries group NAMES, and APIM
+      # forwards those names in X-Auth-Groups. With a GUID->name map still set,
+      # resolve_groups would treat a name as an unmapped key and DROP it, silently making
+      # every search return []. Empty map => names pass through. See DESIGN-oauth-workos.md §6.
       env {
         name  = "GROUP_MAP"
-        value = join(",", [for name, g in azuread_group.security : "${g.object_id}=${name}"])
+        value = local.oauth_enabled ? "" : join(",", [for name, g in azuread_group.security : "${g.object_id}=${name}"])
       }
       # The groups that each get their own /mcp/<group>/ mount + single-tool server.
       # Same source as GROUP_MAP and the APIM operations, so all three stay in lockstep:

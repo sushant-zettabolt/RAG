@@ -1,8 +1,15 @@
 # Design — Real SSO login for the MCP endpoints (WorkOS AuthKit)
 
-**Status:** in progress on branch `feat/mcp-oauth-entra-bridge`. Phase 1 (metadata +
-variables) implemented; Phase 2 (per-group `validate-jwt` switch) pinned by a decoded
-token from the POC — see `WORKOS-SETUP.md`.
+**Status:** implemented on branch `feat/mcp-oauth-entra-bridge`, behind `var.workos_issuer`
+(empty = off, deploy unchanged). Phase 1 (metadata + variables) and Phase 2 (per-group
+`validate-jwt` → WorkOS + name-based 403 + `GROUP_MAP` clear) are both written and
+`terraform validate`-clean on both the off and on paths.
+
+**Not yet verified** — this is deploy-only (no local APIM) and rests on **one contract you
+must make WorkOS honor** (§5): the token's `${oauth_groups_claim}` claim is a multi-valued
+claim whose values are the names in `var.security_groups` (`UG1`…). The POC token
+(`WORKOS-SETUP.md` step 7) confirms WorkOS can emit that; if it emits GUIDs or a different
+shape instead, the fix is `var.oauth_groups_claim` + a one-line tweak, not a redesign.
 
 ## 1. Goal
 
@@ -44,22 +51,26 @@ entirely WorkOS's problem — no OAuth code we write or host.
 | Per-group `validate-jwt` → WorkOS issuer/JWKS + `WWW-Authenticate` header + groups-claim 403 | APIM `pol-group` (Phase 2) | **pending token** |
 | `GROUP_MAP` adjustment (see §6) | `mcp.tf` (Phase 2) | **pending token** |
 
-## 5. Phase 2 — pinned by the POC token, not guessed
+## 5. Phase 2 — written to a defined claim contract
 
-The per-group policy today validates an **Entra** token and checks the `groups` claim for
-the group's **object ID** (a GUID). Under WorkOS the token is different: different issuer,
-different audience, and the group membership arrives as whatever WorkOS maps it to —
-possibly `groups` (names), a `roles`/`permissions` array, or org membership. **Guessing
-this is how you ship an auth bypass.** So Phase 2 waits for a real decoded WorkOS token
-(runbook step 7). Once we see it, the change is small and mechanical:
+The Entra variant (`pol-group.xml.tftpl`) validates an Entra token and checks the `groups`
+claim for the group's **object ID** (GUID). The WorkOS variant (`pol-group-workos.xml.tftpl`)
+does the same shape of work against WorkOS:
 
-- `validate-jwt`: `openid-config` → WorkOS's `/.well-known/openid-configuration`;
-  `audience` → `var.workos_audience`; `issuer` → `var.workos_issuer`.
-- 403 check: compare **`var.oauth_groups_claim`** against the mount's group **name**
-  (`UG1`), not the Entra GUID.
-- 401 path: add `WWW-Authenticate: Bearer resource_metadata="…/.well-known/oauth-protected-resource"`
-  so Claude discovers the AS.
-- `X-Auth-Groups`: inject from the WorkOS claim.
+- `validate-jwt`: `openid-config` = `${workos_issuer}/.well-known/openid-configuration`;
+  `audience` = `var.workos_audience`; `issuer` = `var.workos_issuer`.
+- 403 check: `var.oauth_groups_claim` must contain the mount's group **name** (`UG1`).
+- No-token 401 carries `WWW-Authenticate: Bearer resource_metadata="…/.well-known/oauth-protected-resource"`
+  so Claude discovers the AS and starts the login.
+- `X-Auth-Groups` injected from the WorkOS claim.
+
+**The contract (you make WorkOS honor it, runbook step 4):** the claim named by
+`var.oauth_groups_claim` is a multi-valued JWT claim whose values are exactly the logical
+names in `var.security_groups` (`UG1`…`UG4`) — not Entra display names like `mcpwv-UG1`,
+not GUIDs. We *chose* names because WorkOS's JWT template is configurable, so this is a
+contract we define on both ends, not a value we guess. The POC token just confirms WorkOS
+actually emits it that way; if not, change `var.oauth_groups_claim` (name) and, if the
+values are GUIDs, keep `GROUP_MAP` instead of clearing it (§6).
 
 ## 6. The `GROUP_MAP` gotcha (must not miss)
 
@@ -84,5 +95,8 @@ but 403s on `UG2`. The POC (runbook) proves the claim flow *before* we wire Terr
 | `terraform/variables.tf` | +`workos_issuer`, `workos_audience`, `oauth_groups_claim` |
 | `terraform/oauth.tf` | **new** — protected-resource metadata endpoint (gated on `workos_issuer`) |
 | `terraform/templates/pol-oauth-protected-resource.xml.tftpl` | **new** |
-| `WORKOS-SETUP.md` | **new** — the dashboard runbook that produces the Phase 2 values |
-| `terraform/templates/pol-group.xml.tftpl`, `terraform/mcp.tf` | Phase 2 (pending token) |
+| `terraform/templates/pol-group-workos.xml.tftpl` | **new** — WorkOS per-group variant (validate-jwt + name 403 + WWW-Authenticate) |
+| `terraform/apim.tf` | `group_ops` picks `group-workos` + WorkOS vars when `oauth_enabled` |
+| `terraform/mcp.tf` | `GROUP_MAP` cleared when `oauth_enabled` (§6) |
+| `WORKOS-SETUP.md` | **new** — the dashboard runbook + the claim contract |
+| `terraform/templates/pol-group.xml.tftpl` | unchanged — the Entra-direct variant, still used when OAuth is off |

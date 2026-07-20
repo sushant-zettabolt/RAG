@@ -24,11 +24,18 @@ first. See `DESIGN-oauth-workos.md` for the why.
 > SSO login alone often does **not** carry full group membership — SCIM is the reliable
 > path. This step is the whole point.
 
-## 4. Map the group into a token claim
+## 4. Map the group into a token claim — the contract Phase 2 expects
 - Dashboard → **Authentication / Sessions → JWT Template** (or Roles).
-- Add a custom claim that projects directory groups into the token — e.g. a `groups`
-  array of group names, or map `UG1` to a WorkOS **role**. Name it deliberately; whatever
-  you choose becomes `oauth_groups_claim`.
+- Add a custom claim so the token carries group membership in the shape the APIM policy
+  checks (`pol-group-workos.xml.tftpl`):
+  - **claim name:** `groups` (this is `var.oauth_groups_claim`; change both if you use another)
+  - **value:** a JSON **array of the logical names** in `var.security_groups` —
+    `["UG1"]`, `["UG1","UG3"]`, etc.
+  - ⚠️ **Not** the Entra display name `mcpwv-UG1`, and **not** the group GUID. If SCIM
+    brings the groups in as `mcpwv-UG1`, add a mapping/transform so the emitted value is
+    `UG1` (or set `security_groups` to whatever WorkOS emits — the two just have to match).
+- If you can only get GUIDs into the claim, that's fine too — keep `GROUP_MAP` set instead
+  of cleared (design §6) and tell me; it's a one-line change.
 
 ## 5. Enable MCP client registration
 - Dashboard → **AuthKit / Connect → Configuration** → enable **Dynamic Client

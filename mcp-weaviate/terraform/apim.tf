@@ -28,15 +28,27 @@ locals {
 
   # One retrieval mount per security group, each with its OWN 401/403 gate. Auth is
   # MANDATORY here (unlike the old single /mcp/): a missing token is 401, and a token
-  # whose groups claim lacks THIS group's object ID is 403. group × verb operations,
-  # every operation's policy carrying its own group's GUID so pol-group can check it.
+  # whose groups claim lacks THIS group is 403.
+  #
+  # Two auth variants, chosen by whether OAuth (WorkOS) is enabled:
+  #   * oauth off  -> pol-group: validate an ENTRA token, check the group's object-ID GUID.
+  #   * oauth on   -> pol-group-workos: validate a WORKOS token, check the group NAME, and
+  #                   401s carry WWW-Authenticate so the client discovers the auth server.
+  # See DESIGN-oauth-workos.md. local.oauth_enabled is defined in oauth.tf.
   group_ops = {
     for pair in setproduct(var.security_groups, local.mcp_methods) :
     "mcp-${lower(pair[0])}-${lower(pair[1])}" => {
       method = pair[1]
       url    = "/mcp/${pair[0]}/"
-      policy = "group"
-      vars = {
+      policy = local.oauth_enabled ? "group-workos" : "group"
+      vars = local.oauth_enabled ? {
+        issuer       = var.workos_issuer
+        audience     = var.workos_audience
+        groups_claim = var.oauth_groups_claim
+        group_name   = pair[0]
+        calls        = var.rate_limit_retrieve
+        prm_url      = "${azurerm_api_management.apim.gateway_url}/.well-known/oauth-protected-resource"
+        } : {
         tenant_id       = data.azurerm_client_config.current.tenant_id
         api_app_id      = azuread_application.api.client_id
         group_object_id = azuread_group.security[pair[0]].object_id
