@@ -4,6 +4,12 @@
 changed. Decisions taken: §7.1 substantive (group tools do a scoped search), §7.2 the
 tool re-checks membership, §7.3 the tool name is the group name (spec-literal).
 
+> **Follow-on:** this doc covers the *resource* side (the mounts and the 401/403 gate) with
+> hand-minted Entra tokens. `DESIGN-oauth-workos.md` (branch `feat/mcp-oauth-entra-bridge`)
+> adds a real browser-SSO login in front of it via WorkOS AuthKit, gated on
+> `var.workos_issuer` — the per-group mounts here are unchanged; only the token issuer APIM
+> trusts and the `GROUP_MAP` handling differ.
+
 ## 1. The spec, restated
 
 From the team lead, with "method" read as **MCP tool** (not HTTP method, not JSON-RPC method):
@@ -260,11 +266,17 @@ If APIM proved membership before routing to `/mcp/UG1/`, the tool *could* hard-c
 
 **Recommendation: keep the check** (the amber box in §4). The container app is directly reachable by anything inside the VNet; the second PEP is what makes "APIM was bypassed" a non-event rather than a breach. It costs one dict lookup.
 
-### 7.3 Tool naming
+### 7.3 Tool naming — resolved
 
-Spec says `UG1`. That's a poor tool name for an LLM — it carries no semantics, and the model has to guess what's in it. `search_UG1_documents` with a real description would work far better with agents.
-
-Defaulting to spec-literal `UG1` unless told otherwise. This is a customer-facing name, so it's the lead's call.
+Spec says `UG1`, which carries no semantics for an LLM. The **name** must stay `UG1` (the
+path, the APIM 403 check, and the SDK registry are all keyed on it — §7.4), but the
+**description** an agent routes on is free. So each group tool now advertises its domain:
+`topics.py` maps `UG1→Finance`, `UG2→Legal`, `UG3→Engineering`, `UG4→IT & Security Ops`,
+and `_describe()` builds a description leading with that domain and the kinds of questions
+it answers. The same file seeds on-theme sample chunks, so an agent picks the right tool
+from *what it holds* — no "call the UG1 tool" needed — and gets useful results. A group not
+listed in `topics.py` falls back to the generic name-only description. This resolves the
+open question without touching the RBAC identifier.
 
 ### 7.4 The group is encoded twice — can they disagree?
 
@@ -299,7 +311,8 @@ not a correctness issue.
 | `terraform/apim.tf` | `local.ops` is now `setproduct(groups, verbs)` + public × verbs + ingest; each op carries its own `vars` (incl. its group's object ID) |
 | `terraform/mcp.tf` | new `MCP_GROUPS` env = `join(",", var.security_groups)` |
 | `terraform/terraform.tfvars` | `security_groups = ["UG1","UG2","UG3","UG4"]` |
-| `mcp/app/mcp_server.py` | `build_servers()` factory: one `MCPServer` + one tool per group, plus `public` |
+| `mcp/app/mcp_server.py` | `build_servers()` factory: one `MCPServer` + one tool per group, plus `public`; `_describe()` builds a domain-led description from `topics.py` (§7.3) |
+| `mcp/app/topics.py` | **new** — one source of truth for each group's domain (label/blurb/keywords) + sample chunks; read by both the tool descriptions and the seed |
 | `mcp/app/main.py` | loop-mount every server; `AsyncExitStack` enters each session manager |
 | `local/docker-compose.yml` | `MCP_GROUPS` default `UG1,UG2,UG3,UG4` (matches the seed and `var.security_groups`) |
 | `mcp/app/seed.py` | one doc per group, tagged + `department` = `UG1`…`UG4` |

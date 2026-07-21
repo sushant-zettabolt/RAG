@@ -11,6 +11,16 @@ resource "azurerm_subnet" "aca" {
   resource_group_name  = azurerm_resource_group.rg.name
   virtual_network_name = azurerm_virtual_network.vnet.name
   address_prefixes     = [var.subnet_aca_cidr]
+
+  # Required for azurerm_container_app_environment.cae's infrastructure_subnet_id —
+  # Azure rejects the Managed Environment otherwise with ManagedEnvironmentSubnetDelegationError.
+  delegation {
+    name = "aca-delegation"
+    service_delegation {
+      name    = "Microsoft.App/environments"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
 }
 
 resource "azurerm_subnet" "weaviate" {

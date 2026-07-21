@@ -92,12 +92,25 @@ variable "workos_audience" {
   type    = string
   default = "" # the MCP resource identifier WorkOS mints tokens for (token `aud`)
 }
-# The claim WorkOS maps Entra group membership into. VERIFY against a decoded token in
-# the POC before wiring the per-group check — WorkOS may surface groups as `groups`,
-# a roles array, or org membership depending on how the connection is mapped.
+# CONFIRMED against a real decoded token (2026-07-21, WORKOS-SETUP.md step 8): WorkOS
+# does NOT emit a `groups` array. Directory Sync group membership only reaches the token
+# via WorkOS Roles: a role mapped from the synced group produces a `role` (string, the
+# role's auto-generated slug) and `roles` (array, same slugs — supports multiple roles).
+# `roles` is the safer claim to check (works whether the user ends up with one role or
+# several). APIM's Jwt.Claims collection returns string[] for both scalar and array
+# claims, so the same Contains(...) check works for either name.
 variable "oauth_groups_claim" {
   type    = string
-  default = "groups"
+  default = "roles"
+}
+
+# WorkOS auto-slugs a custom Role's display name (e.g. "UG1") to something like
+# "org-ug1" — confirmed for UG1 in the POC. This is NOT guaranteed to be a fixed
+# "org-<lowercase-name>" formula for every role; verify each of UG2/UG3/UG4's actual
+# slug in the WorkOS Roles tab and override here if any differ from the computed guess.
+variable "workos_role_slugs" {
+  type    = map(string)
+  default = {}
 }
 
 variable "budget_amount" { type = number }

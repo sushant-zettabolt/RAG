@@ -29,6 +29,7 @@ from weaviate.classes.query import Filter
 
 from auth import resolve_groups
 from embedding import TASK_QUERY, embed_one
+from topics import GROUP_TOPICS
 from weaviate_client import COLLECTION
 
 # Bounded so a client can't turn one call into a whole-collection scan. Advertised in
@@ -100,12 +101,26 @@ def _make_group_tool(group: str) -> Callable:
 
     search.__name__ = group
     search.__qualname__ = group
-    search.__doc__ = (
-        f"Search internal document chunks readable by the {group} security group.\n\n"
-        f"    Only callers who are members of {group} get results; everyone else gets an\n"
-        f"    empty list. Results are restricted to chunks tagged for {group}."
-    )
+    search.__doc__ = _describe(group)
     return search
+
+
+def _describe(group: str) -> str:
+    """The tool description an MCP client reads to route on its own. Leads with the DOMAIN
+    (from topics.py) so an agent picks this tool by what it holds — not by being told the
+    group name — then states the access-control behaviour."""
+    topic = GROUP_TOPICS.get(group)
+    if not topic:
+        return (
+            f"Search internal document chunks readable by the {group} security group. "
+            f"Only members of {group} get results; everyone else gets an empty list."
+        )
+    return (
+        f"Search {topic['label']} documents — {topic['blurb']}. "
+        f"Use this tool when the question is about {topic['keywords']}. "
+        f"Access-controlled to the {group} ({topic['label']}) security group: callers who "
+        f"are not members receive an empty list."
+    )
 
 
 def _make_public_tool() -> Callable:

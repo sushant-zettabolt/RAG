@@ -18,6 +18,27 @@ Two deploy modes, same code, chosen by whether `workos_issuer` is set:
 
 ---
 
+## Ready to deploy? (checked 2026-07-20)
+
+**Path A (Entra bearer tokens): yes**, after the two edits below. `terraform validate` passes
+with OAuth off *and* on, the local stack passes `make verify` (per-group 401/403 isolation),
+and a deploy with `workos_issuer` empty is byte-identical to the pre-OAuth stack.
+
+Edit `terraform/terraform.tfvars` first — these are still placeholders:
+- [ ] `apim_publisher_email` — `you@example.com` → a real address (APIM **requires** it)
+- [ ] `budget_contact_emails` — `["you@example.com"]` → real address(es), or budget alerts go nowhere
+- [ ] confirm `budget_start_date` is the first of a month, RFC3339
+
+**Path B (WorkOS SSO): not yet.** Do `WORKOS-SETUP.md` (WorkOS tenant + Entra SSO **+ SCIM**
++ the `groups` claim) and send back a decoded staging token so the claim wiring is confirmed.
+Until then, leave `workos_issuer` empty and deploy Path A.
+
+> Security reminder: the Jina key goes in via `export TF_VAR_jina_api_key=…` only — never in
+> `terraform.tfvars` (committed). The current key has been in chat history; **rotate it** before
+> a real deploy.
+
+---
+
 ## Prerequisites (both paths)
 ```bash
 az login                              # run interactively:  ! az login
@@ -95,16 +116,28 @@ of clearing it (`DESIGN-oauth-workos.md` §6). Send me the decoded token.
 
 ---
 
-## Data note (so 200s aren't empty)
-Cloud Weaviate starts empty; `seed.py` is local-only. Ingest UG-tagged docs via APIM
-(needs an `Ingest.Write` app-role token):
+## Data note — seed the cloud with the demo docs (so 200s aren't empty)
+Cloud Weaviate starts empty. `seed.py` can now seed cloud too: it embeds the
+Finance/Legal/Engineering/SecOps sample chunks from `topics.py` and POSTs them through APIM.
+It needs a bearer token with the **`Ingest.Write`** app role (README post-deploy step 2) and
+the local stack running — the local container does the embedding, so keep
+`EMBEDDING_PROVIDER=jina` + `JINA_API_KEY` in `local/.env` to match cloud's model + width.
+
 ```bash
-curl -X POST "$APIM/ingest" -H "Authorization: Bearer <ingest-token>" \
-  -H 'Content-Type: application/json' \
-  -d '{"items":[{"content":"UG1 quarterly report","vector":[/*1024 floats*/],"securityGroups":["UG1"],"department":"UG1"}]}'
+APIM=$(terraform -chdir=terraform output -raw apim_gateway_url)
+API=$(terraform -chdir=terraform output -raw api_app_id)
+INGEST=$(az account get-access-token --resource "api://$API" --query accessToken -o tsv)
+#   ^ the calling principal must be assigned Ingest.Write on the mcpwv-api app
+
+docker compose -f local/docker-compose.yml exec -T \
+  -e MCP_URL="$APIM" -e INGEST_TOKEN="$INGEST" mcp python seed.py
+# -> seed: 200 {'ingested': 14}
 ```
-You do **not** need data to validate RBAC — the **401 vs 403 vs 200** distinction is the
-test and works on an empty DB.
+Now a `UG1` member asking *"how much revenue last quarter?"* gets the Q2 earnings chunk, and
+Claude picks the tool from its description — no "use the UG1 tool" needed.
+
+> You do **not** need data to validate RBAC — the **401 vs 403 vs 200** distinction is the
+> test and works on an empty DB. Seed only when you want the tools to return real content.
 
 ## Local sanity (no Azure)
 ```bash

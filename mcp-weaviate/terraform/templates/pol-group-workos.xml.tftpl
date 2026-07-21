@@ -5,12 +5,18 @@
        * validate-jwt trusts WORKOS (issuer/JWKS), not Entra.
        * a no-token request returns 401 + WWW-Authenticate: resource_metadata=... so the
          MCP client discovers the authorization server and starts the OAuth/DCR login.
-       * the 403 membership check compares the WorkOS groups claim against this mount's
-         group NAME ("UG1"), not an Entra object-ID GUID.
+       * the 403 membership check compares a WorkOS ROLE claim against this mount's
+         role SLUG, not an Entra object-ID GUID and not a raw group name.
 
-     CONTRACT (configure WorkOS to match — WORKOS-SETUP.md step 4): the token carries a
-     multi-valued claim `${groups_claim}` whose values are the logical group names in
-     var.security_groups (UG1..UG4). Escaped &quot; are C# strings inside XML attrs. -->
+     CONTRACT (confirmed against a real decoded token — WORKOS-SETUP.md step 8, 2026-07-21):
+     WorkOS does not emit a `groups` array. A Directory Sync group only reaches the token
+     via WorkOS Roles: mapping the group to a Role produces `role` (string) and `roles`
+     (array) claims holding the Role's auto-generated SLUG (e.g. a Role named "UG1" slugs
+     to "org-ug1" — NOT the group name itself). `${groups_claim}` names whichever claim to
+     read (default "roles"); `${role_slug}` is the slug this mount checks for. APIM's
+     Jwt.Claims returns string[] for both scalar and array claims, so the same
+     Contains(...) check below works whether `${groups_claim}` is "role" or "roles".
+     Escaped &quot; are C# strings inside XML attrs. -->
 <policies>
   <inbound>
     <base />
@@ -34,22 +40,21 @@
       <audiences><audience>${audience}</audience></audiences>
       <issuers><issuer>${issuer}</issuer></issuers>
     </validate-jwt>
-    <!-- Per-group gate: forbidden unless the groups claim carries THIS group's name.
-         Same structure as the Entra variant, but name-based (WorkOS emits names). -->
+    <!-- Per-group gate: forbidden unless the role claim carries THIS group's role slug. -->
     <choose>
       <when condition="@{
           var jwt = (Jwt)context.Variables[&quot;jwt&quot;];
           if (!jwt.Claims.ContainsKey(&quot;${groups_claim}&quot;)) { return true; }
-          return !jwt.Claims[&quot;${groups_claim}&quot;].Contains(&quot;${group_name}&quot;);
+          return !jwt.Claims[&quot;${groups_claim}&quot;].Contains(&quot;${role_slug}&quot;);
       }">
         <return-response><set-status code="403" reason="Forbidden" /></return-response>
       </when>
     </choose>
     <rate-limit-by-key calls="${calls}" renewal-period="60"
         counter-key="@(((Jwt)context.Variables[&quot;jwt&quot;]).Subject ?? context.Request.IpAddress)" />
-    <!-- Inject the resolved group names for the container; override so a client-supplied
-         header never survives. WorkOS emits names, so no GROUP_MAP is needed downstream
-         (mcp.tf clears it when OAuth is on). -->
+    <!-- Inject the resolved role slug(s) for the container; override so a client-supplied
+         header never survives. WorkOS emits slugs (not group names), so no GROUP_MAP is
+         needed downstream (mcp.tf clears it when OAuth is on). -->
     <set-header name="X-Auth-Groups" exists-action="override">
       <value>@{ var jwt=(Jwt)context.Variables["jwt"];
         return jwt.Claims.ContainsKey("${groups_claim}") ? string.Join(",", jwt.Claims["${groups_claim}"]) : ""; }</value>

@@ -63,3 +63,10 @@ log_retention_days         = 30    # 💰 controls Log Analytics ingestion cost
 budget_amount         = 300                    # your monthly ceiling in billing currency
 budget_start_date     = "2026-07-01T00:00:00Z" # first of a month, RFC3339
 budget_contact_emails = ["you@example.com"]    # << CHANGE
+
+# --- MCP Authorization (WorkOS AuthKit) — Path B, POC/staging ---
+# Confirmed 2026-07-21 against a real decoded token (WORKOS-SETUP.md step 8):
+# WorkOS emits `role`/`roles` claims holding a role SLUG, not a `groups` array.
+workos_issuer      = "https://spirited-flight-80-staging.authkit.app"
+workos_audience    = "https://mcpwv-apim-6a0bfc.azure-api.net" # = apim_gateway_url output; must match the "MCP resource indicator" set in WorkOS Connect → Configuration
+oauth_groups_claim = "roles"

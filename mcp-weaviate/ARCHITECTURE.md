@@ -250,4 +250,26 @@ Everything else — VNet, NSG, VM, disks, ACR, KV, MI, LAW, App Insights, budget
 change. That is the cheapest possible shape for it, and it's worth telling the lead.
 
 ---
-*Grounded in the repo at `feat/per-group-tool-rbac`. Diagrams render on GitHub.*
+
+## 7. What the **WorkOS OAuth** path changes (optional, `feat/mcp-oauth-entra-bridge`)
+
+The diagrams above are the **default** (`workos_issuer = ""`): APIM validates an **Entra**
+bearer token the user mints by hand. Set `workos_issuer` and the same code switches to a
+real MCP Authorization flow so the client logs in via browser SSO **once** and refreshes
+silently. See `DESIGN-oauth-workos.md`. **Still no new Azure resources** — it is again a
+policy-and-env change, plus one anonymous metadata operation.
+
+| Box | Change when `workos_issuer` is set (`local.oauth_enabled`) |
+|---|---|
+| `mcpwv-apim-<sfx>` | Each `/mcp/<group>/` op uses **`pol-group-workos`** instead of `pol-group`: `validate-jwt` trusts **WorkOS** (`${issuer}/.well-known/openid-configuration`, `aud = workos_audience`), a no-token request returns **401 + `WWW-Authenticate: Bearer resource_metadata=…`**, and the 403 check compares the groups claim against the group **NAME** (`UG1`), not an Entra GUID. **One new op:** anonymous `GET /.well-known/oauth-protected-resource` (RFC 9728) pointing the client at WorkOS. |
+| `mcpwv-mcp` | **`GROUP_MAP` is cleared** (`mcp.tf:107`). WorkOS tokens carry names, so a GUID→name map would drop them → silent `[]`. Names now pass through `resolve_groups` unchanged. |
+| Entra | No longer the token issuer the gateway trusts — it is the **SSO + SCIM source** WorkOS federates to. The user still signs in with their corporate account; WorkOS mints the JWT APIM validates. |
+
+Flow: client → 401+`WWW-Authenticate` → `GET /.well-known/oauth-protected-resource` →
+WorkOS DCR/authorize → **Entra SSO login (once)** → WorkOS token → APIM `validate-jwt`
+(WorkOS) → container. Deploy/verify steps: `DEPLOY-AND-TEST.md` Path B; dashboard setup:
+`WORKOS-SETUP.md`. This path is **deploy-verified only** — no local APIM.
+
+---
+*Per-group (§1–6) grounded at `feat/per-group-tool-rbac`; the OAuth path (§7) at
+`feat/mcp-oauth-entra-bridge`. Diagrams render on GitHub.*

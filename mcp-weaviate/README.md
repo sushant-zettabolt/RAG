@@ -2,30 +2,37 @@
 
 A service wrapping a self-hosted **Weaviate** vector database, serving
 access-controlled document chunks. **Reading is MCP-only** (Model Context Protocol,
-Streamable HTTP): all retrieval goes through a single `/mcp/` endpoint, so the RBAC
-filter lives in exactly one place. Writing and health are REST.
+Streamable HTTP); writing and health are REST.
 
-**MCP** — one endpoint, `/mcp/`. Takes text and embeds it for you, so an MCP client
-(Claude Desktop, an agent) can point straight at it. **Auth is optional on this
-endpoint** — a bearer token gets you role-based results, no token gets you public
-ones:
+**MCP** — **one mount per security group, plus a public one.** Each mount is its own
+single-tool MCP server, so the group being addressed lives in the **URL** — the one
+thing an API gateway can gate on. That is what lets APIM answer a real `401`/`403`
+*before* the request reaches Python. See `DESIGN-per-group-tools.md`.
 
-| Tool                      | With a token (authenticated)              | With no token (anonymous)      |
-|---------------------------|-------------------------------------------|--------------------------------|
-| `search_documents`        | chunks in the caller's security groups    | **empty** (fails closed)       |
-| `search_public_documents` | public chunks                             | public chunks                  |
+| Mount            | Tool          | Auth                                | Returns                                                        |
+|------------------|---------------|-------------------------------------|----------------------------------------------------------------|
+| `/mcp/public/`   | `public`      | none                                | public chunks (`isPublic == true`) only                        |
+| `/mcp/UG1/`      | `UG1`         | Bearer token, **member of `UG1`**   | chunks tagged `UG1` · non-member → **403** · no token → **401** |
+| `/mcp/UG2..UG4/` | `UG2`…`UG4`   | same, each enforcing **its own** group | mirrors `UG1`                                               |
 
-Both tools are visible to every caller; the difference is entirely in what they
-return. `search_documents` reads the caller's groups and **fails closed to empty**
-when there are none; `search_public_documents` takes no auth context and can only
-ever return `isPublic == true` rows. Rate limits differ by caller: authenticated
-requests are counted **per user** (default 100/min), anonymous ones **per IP** on a
-stricter number (default 10/min) plus a daily quota.
+`UG1`…`UG4` come from one list — `security_groups` in `terraform.tfvars` — which also
+generates the Entra security groups, the APIM operations + their 401/403 policies, and
+the container mounts. Add a name there and the whole surface expands from it. Rate limits
+differ by mount: a valid group token is counted **per user** (default 100/min); the
+public mount is **per IP** on a stricter number (default 10/min) plus a daily quota.
 
-> **One endpoint, so the anonymous caller *sees* `search_documents`** (and may call
-> it — it just returns nothing). An earlier design used a second, separate MCP server
-> that didn't carry the tool at all; this is simpler, at the cost of that extra layer.
-> The guarantee now rests entirely on the fail-closed check, so that check is load-bearing.
+Each group tool also **re-checks membership and fails closed to empty** — defence for a
+caller who reaches the container directly inside the VNet (bypassing APIM), and the only
+enforcement locally, where there is no APIM. See `DESIGN-per-group-tools.md` §7.2/§7.4.
+
+> **Login has two modes** (same code, chosen by whether `workos_issuer` is set):
+> - **Entra bearer (default):** you mint a token by hand (`az account get-access-token`)
+>   and pass it as `Authorization: Bearer …`. APIM validates it against Entra.
+> - **Real OAuth/SSO:** set `workos_issuer` and the MCP client runs the MCP Authorization
+>   flow — hits the endpoint, browser SSO to Entra **once** via **WorkOS AuthKit**, then
+>   refreshes silently. No token pasting. Everything OAuth is gated on `workos_issuer`
+>   (empty = off, deploy byte-identical). See `DESIGN-oauth-workos.md`, `WORKOS-SETUP.md`,
+>   and the step-by-step `DEPLOY-AND-TEST.md`.
 
 **REST** — everything that isn't retrieval:
 
@@ -88,13 +95,13 @@ make local-down                       # stop + delete the volume
 ```
 
 `make verify` must show `/health` → `ok`, then `PASS` for every check, which drive
-the real MCP protocol client against the single `/mcp/` endpoint:
+the real MCP protocol client against the per-group mounts (`/mcp/UG1/`…, `/mcp/public/`):
 - `/retrieve` and `/public` are **gone** (404) — retrieval has no REST path
-- authenticated as `Finance` → returns the **Finance** doc
-- authenticated as `Finance` aimed at Legal's content → **never** leaks Legal
-- `search_public_documents` → public only, even with a spoofed group header
-- anonymous (no token) `search_public_documents` → public chunks
-- anonymous `search_documents` → **empty** (fails closed)
+- the `/mcp/UG1/` mount, as a `UG1` member → returns the **UG1** doc
+- the `UG1` tool aimed at another group's content → **never** leaks it
+- `/mcp/UG1/` with `X-Auth-Groups: UG2` (wrong group) → **fails closed to empty**
+- `/mcp/public/` → public chunks only, even with a spoofed group header
+- a mismatched `params.name` on a mount → unknown-tool error, not another group's data
 
 > **Local vs cloud auth.** Locally there is no APIM, so you set `X-Auth-Groups`
 > yourself to simulate the claim APIM would inject from a validated JWT. In
@@ -106,24 +113,29 @@ the real MCP protocol client against the single `/mcp/` endpoint:
 
 ## Groups: names vs Entra object IDs (`GROUP_MAP`)
 
-Documents are tagged with readable group **names** (`securityGroups: ["Finance"]`),
-but Entra's `groups` claim carries group **object IDs** (GUIDs) — that's what APIM
+Documents are tagged with readable group **names** (`securityGroups: ["UG1"]`),
+but an Entra `groups` claim carries group **object IDs** (GUIDs) — that's what APIM
 puts in `X-Auth-Groups`. `GROUP_MAP` bridges the two:
 
 ```
-GROUP_MAP="8f4a1c2e-...=Finance,9b2c3d4e-...=Legal"
+GROUP_MAP="8f4a1c2e-...=UG1,9b2c3d4e-...=UG2"
 ```
 
-- **Unset (local):** the header is taken at face value, so you can send `Finance`.
-- **Set (Azure, wired by terraform):** only listed object IDs are honored and are
-  translated to names. Anything else is **dropped, not trusted** — so a caller who
-  reaches the Container App directly and sends `X-Auth-Groups: Finance` gets nothing.
+- **Unset (local):** the header is taken at face value, so you can send `UG1`.
+- **Set (Azure Entra path, wired by terraform):** only listed object IDs are honored and
+  are translated to names. Anything else is **dropped, not trusted** — so a caller who
+  reaches the Container App directly and sends `X-Auth-Groups: UG1` gets nothing.
 
-Without a correct map in cloud, GUIDs are compared against names, match nothing, and
-**every authorized user silently gets zero results** (fail-closed, but broken).
-Terraform creates one Entra security group per `security_groups` entry in
-`terraform.tfvars` and generates the map automatically. To rehearse the cloud
-behaviour locally, set `GROUP_MAP` in your environment before `make local-up`.
+Without a correct map on the Entra path, GUIDs are compared against names, match nothing,
+and **every authorized user silently gets zero results** (fail-closed, but broken).
+Terraform creates one Entra security group per `security_groups` entry and generates the
+map automatically. To rehearse it locally, set `GROUP_MAP` before `make local-up`.
+
+> **OAuth path clears `GROUP_MAP`.** A WorkOS token carries group **names** (`UG1`), not
+> GUIDs, and APIM forwards those names. With a GUID→name map still set, `resolve_groups`
+> would treat a name as an unmapped key and **drop it → every search returns `[]`**. So
+> when `workos_issuer` is set, terraform sets `GROUP_MAP=""` (names pass through). This is
+> the single most likely silent breakage — see `DESIGN-oauth-workos.md` §6.
 
 ---
 
@@ -177,20 +189,19 @@ make test                                        # installs tests/requirements.t
 - **`active: local`** (default): tests set `X-Auth-Groups` directly, same as
   `make verify`, since there's no APIM locally to derive it from a token.
 - **`active: prod`**: tests present real Entra bearer tokens instead
-  (`bearer_token_finance`, `bearer_token_legal`, `bearer_token_no_groups`,
+  (`bearer_token_ug1`…`bearer_token_ug4`, `bearer_token_no_groups`,
   `bearer_token_ingest`) — fill these in and set `base_url` to
   `terraform output -raw apim_gateway_url`. Any test whose required token is
   blank **skips** with a clear reason rather than failing.
 
-Covers the MCP surface (the whole read path): the right department's doc comes back,
-cross-group isolation (a Finance-scoped query aimed at Legal's own content never
-leaks Legal), `search_public_documents` ignoring a spoofed auth header, and the two
-anonymous cases on the shared endpoint — `search_public_documents` still works, while
-`search_documents` fails closed to empty. Plus: health, that `/retrieve` and
-`/public` stay **404** (retrieval must not regrow a REST path), an ingest → MCP-search
-round trip, that `/ingest` rejects a wrong-length vector instead of reporting success,
-that `k` is bounded in the schema and out-of-range values are rejected, that tools
-don't expose the injected `ctx`, and the `GROUP_MAP` resolution rules.
+Covers the MCP surface (the whole read path): the right group's doc comes back on its
+own mount, cross-group isolation (a `UG1` query aimed at another group's content never
+leaks it, and a mismatched `params.name` finds no handler), the `public` tool ignoring a
+spoofed auth header, and the wrong-group mount failing closed to empty. Plus: health, that
+`/retrieve` and `/public` stay **404** (retrieval must not regrow a REST path), an
+ingest → MCP-search round trip, that `/ingest` rejects a wrong-length vector instead of
+reporting success, that `k` is bounded in the schema and out-of-range values are rejected,
+that tools don't expose the injected `ctx`, and the `GROUP_MAP` resolution rules.
 
 `tests/test_auth.py` runs in-process rather than against the container — it's the
 only place the **cloud** group path can be covered, since local mode has no APIM
@@ -215,8 +226,8 @@ make deploy               # terraform apply -auto-approve — creates everything
 Terraform creates the groups and the role but deliberately does **not** decide who
 holds them — membership is an Entra operation, not something this service exposes.
 
-1. **Put users in the security groups.** Terraform creates `${prefix}-Finance` and
-   `${prefix}-Legal` (from `security_groups` in `terraform.tfvars`). Add users in the
+1. **Put users in the security groups.** Terraform creates `${prefix}-UG1` …
+   `${prefix}-UG4` (from `security_groups` in `terraform.tfvars`). Add users in the
    Entra portal → **Groups**, or via Microsoft Graph / `azuread_group_member`. A user
    in no group retrieves nothing. Confirm the wiring with:
    ```bash
@@ -309,9 +320,10 @@ mcp-weaviate/
 ├── Makefile                 # local-up / local-down / verify | init / plan / deploy / destroy
 ├── local/                   # docker-compose local stack + .env (single local config)
 ├── mcp/                     # the service (Dockerfile, app/)
-│   └── app/  main.py        # mounts /mcp, serves REST /ingest + /health
-│              mcp_server.py # the MCP server and its two tools
+│   └── app/  main.py        # mounts /mcp/<group>/ + /mcp/public/, serves REST /ingest + /health
+│              mcp_server.py # build_servers(): one single-tool MCP server per group + public
 │              auth.py       # X-Auth-Groups -> group names (GROUP_MAP)
 │              embedding.py  # jina | fake providers, startup validation
 └── terraform/               # Azure IaC; terraform.tfvars = single Azure config
+                             # oauth.tf + pol-group-workos = optional WorkOS OAuth (workos_issuer)
 ```

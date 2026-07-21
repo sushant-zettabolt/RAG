@@ -20,7 +20,7 @@ Entra + APIM for identity and the gateway, all provisioned by Terraform on Azure
 | 3 | **REST API layer** | `main.py` | FastAPI, Pydantic models & validation (`Field(min_length/max_length)`), `lifespan` startup/shutdown, fail-at-boot vs fail-per-request, HTTP status semantics (403/422) |
 | 4 | **Embeddings** | `mcp/app/embedding.py` | Vector embeddings as a concept, **provider abstraction**, the Jina API (Bearer auth, **task-aware** query vs passage, `dimensions`), why **ingest and query must share one model + width**, config validation |
 | 5 | **Vector database** | `mcp/app/weaviate_client.py`, `seed.py` | Weaviate: collections/schema, `Vectorizer.none()` (bring-your-own-vectors), **`near_vector` similarity search**, server-side **filters** (`contains_any`, `equal`), **batch ingest** with per-object error collection, retry-on-connect |
-| 6 | **APIM policies** | `terraform/templates/pol-*.xml.tftpl`, `apim.tf` | API gateway pattern: **`validate-jwt`** against Entra, **optional auth** via `<choose>/<when>/<otherwise>`, **`rate-limit-by-key`** & **`quota-by-key`**, header **injection/stripping** as a security control, per-operation policy, routing all 3 MCP verbs (POST/GET/DELETE) |
+| 6 | **APIM policies** | `terraform/templates/pol-*.xml.tftpl`, `apim.tf` | API gateway pattern: **`validate-jwt`** (against Entra, or WorkOS on the OAuth path), **mandatory per-group 401/403** vs an **anonymous** public policy, `for_each`-generated per-operation policies, **`rate-limit-by-key`** & **`quota-by-key`**, header **injection/stripping** as a security control, routing all 3 MCP verbs (POST/GET/DELETE), and (optional) the RFC 9728 `WWW-Authenticate` → protected-resource-metadata handshake that bootstraps OAuth |
 | 7 | **Infrastructure as Code** | all `terraform/*.tf` | Terraform: providers, resources, `for_each`/`toset`, `dynamic` blocks, `templatefile`, `lifecycle { precondition }`, `locals`, outputs, state; one-command `apply`/`destroy` |
 | 8 | **Identity & Entra** | `terraform/identity.tf` | App registration, **app roles** (`Ingest.Write`), service principals, **security groups** & the `groups` claim, **user-assigned managed identity**, RBAC **role assignments** (AcrPull, Key Vault) |
 | 9 | **Networking** | `terraform/network.tf` | VNet/subnet design, CIDR planning, **static private IP**, **NSGs**, private-endpoint subnet, public-vs-private posture toggle |
@@ -79,7 +79,7 @@ Grouped so you know exactly where the edges are.
 - **Zero-trust / mTLS / service mesh** — out of scope.
 
 ### Client & product side
-- **Token acquisition / the OAuth client flow** — you consume validated tokens; you never build the app that *logs a user in* and gets the token (auth code flow, MSAL, consent, refresh tokens).
+- **Token acquisition / the OAuth client flow** — you consume validated tokens; you never build the app that *logs a user in*. The optional WorkOS OAuth path (`DESIGN-oauth-workos.md`) makes you *wire up and see* a real MCP Authorization flow (DCR, PKCE, browser SSO, silent refresh) end-to-end, but the client half is done by Claude and the auth-server half by WorkOS — you configure and validate it, you don't hand-code MSAL/auth-code-flow yourself.
 - **Frontend / any UI** — there is no client application.
 - **API product management** — APIM developer portal, products, subscriptions, versioning/revisions are unused.
 

@@ -45,7 +45,7 @@ locals {
         issuer       = var.workos_issuer
         audience     = var.workos_audience
         groups_claim = var.oauth_groups_claim
-        group_name   = pair[0]
+        role_slug    = lookup(var.workos_role_slugs, pair[0], "org-${lower(pair[0])}")
         calls        = var.rate_limit_retrieve
         prm_url      = "${azurerm_api_management.apim.gateway_url}/.well-known/oauth-protected-resource"
         } : {

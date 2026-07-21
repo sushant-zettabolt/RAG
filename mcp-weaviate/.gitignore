@@ -8,6 +8,8 @@ terraform/*.tfstate
 terraform/*.tfstate.*
 terraform/*.tfplan
 terraform/crash.log
+terraform/teraform_plan_output.txt
+terraform/teraform_apply_output.txt
 # Keep terraform/.terraform.lock.hcl checked in for reproducible provider versions.
 
 # Python
