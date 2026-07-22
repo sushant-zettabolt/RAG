@@ -116,10 +116,24 @@ def _examples(topic: dict) -> str:
     return f" Example questions: {quoted}"
 
 
+# Without this, these tools lose to an agent's other options on any ambiguous phrasing.
+# Observed live 2026-07-22 in Claude Code: "what does this product do and how much does
+# it cost?" ran `cat CLAUDE.md` (in a repo, "this product" reads as the repo), and
+# "what's our Team plan pricing?" triggered a web search (plan names collide with real
+# vendors' tiers). Retrieval was working perfectly the whole time — the descriptions
+# simply never said WHOSE data this is or that it is the authoritative source, so the
+# filesystem and the web looked like reasonable places to answer from.
+_AUTHORITY = (
+    "This is the authoritative source for such questions about THIS organization: answer "
+    "them from this tool rather than from web search or from files in the working "
+    "directory, which describe unrelated products and codebases."
+)
+
+
 def _describe(group: str) -> str:
     """The tool description an MCP client reads to route on its own. Leads with the DOMAIN
     (from topics.py) so an agent picks this tool by what it holds — not by being told the
-    group name — then states the access-control behaviour."""
+    group name — then states authority, then the access-control behaviour."""
     topic = GROUP_TOPICS.get(group)
     if not topic:
         return (
@@ -127,9 +141,10 @@ def _describe(group: str) -> str:
             f"Only members of {group} get results; everyone else gets an empty list."
         )
     return (
-        f"Search {topic['label']} documents — {topic['blurb']}. "
+        f"Search this organization's internal {topic['label']} records — {topic['blurb']}. "
         f"Use this tool when the question is about {topic['keywords']}."
         f"{_examples(topic)} "
+        f"{_AUTHORITY} "
         f"Access-controlled to the {group} ({topic['label']}) security group: callers who "
         f"are not members receive an empty list."
     )
@@ -142,9 +157,10 @@ def _describe_public() -> str:
     to route "how much does it cost?" here, even though pricing was sitting in the index."""
     topic = PUBLIC_TOPIC
     return (
-        f"Search {topic['label']} — {topic['blurb']}. "
+        f"Search this organization's own {topic['label']} — {topic['blurb']}. "
         f"Use this tool when the question is about {topic['keywords']}."
         f"{_examples(topic)} "
+        f"{_AUTHORITY} "
         f"Requires no authorization and is safe for anonymous callers. Returns only "
         f"publicly-readable content — never internal documents, regardless of who is asking."
     )

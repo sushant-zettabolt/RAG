@@ -24,8 +24,11 @@ mcp_max_replicas = 10
 # Bump whenever mcp/app/*.py changes — acr.tf's build_push only re-triggers on this tag
 # or a Dockerfile change, not on source edits. v2: richer per-domain seed content and
 # tool descriptions generated from topics.py (including the public tool, which
-# previously described only its access semantics and never its content).
-mcp_image_tag = "v2"
+# previously described only its access semantics and never its content). v3: descriptions
+# now name the ORGANIZATION and assert authority — without that, an agent answered
+# product/pricing questions from `cat CLAUDE.md` or a web search instead of calling the
+# tool at all (observed live; retrieval was fine, routing was losing).
+mcp_image_tag = "v3"
 
 # --- Embeddings ---
 # The MCP tools embed the caller's query at request time, so the service needs a
