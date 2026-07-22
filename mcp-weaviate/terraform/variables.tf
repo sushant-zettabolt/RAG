@@ -116,3 +116,53 @@ variable "workos_role_slugs" {
 variable "budget_amount" { type = number }
 variable "budget_start_date" { type = string }
 variable "budget_contact_emails" { type = list(string) }
+
+# --- MCP Authorization (self-hosted Entra DCR shim) — replaces WorkOS if enabled ---
+# See DESIGN-oauth-entra-dcr-shim.md. Mutually exclusive with the WorkOS path
+# (var.workos_issuer) — a precondition in entra_shim.tf enforces this. false (default) =
+# byte-identical to today, nothing in entra_shim.tf deploys.
+variable "entra_dcr_shim_enabled" {
+  type    = bool
+  default = false
+}
+
+variable "entra_shim_image_tag" {
+  type    = string
+  default = "v1"
+}
+
+variable "entra_shim_min_replicas" {
+  type    = number
+  default = 1
+}
+
+variable "entra_shim_max_replicas" {
+  type    = number
+  default = 5
+}
+
+# DESIGN-oauth-entra-dcr-shim.md §11 item 3: Postgres over Table Storage — the
+# refresh-token reuse-detection compare-and-set (db.py: process_refresh_token) needs a
+# real row lock (SELECT ... FOR UPDATE), which Table Storage doesn't offer.
+variable "entra_shim_db_sku_name" {
+  type    = string
+  default = "B_Standard_B1ms" # cheapest burstable tier — dev/test posture, like apim_sku
+}
+
+variable "subnet_shim_db_cidr" {
+  type    = string
+  default = "10.40.6.0/24"
+}
+
+# DESIGN-oauth-entra-dcr-shim.md §6: bounded role-change propagation window. Shorter =
+# faster revocation propagation, more frequent refresh round trips.
+variable "opaque_access_token_ttl_seconds" {
+  type    = number
+  default = 900
+}
+
+# §8: unconditional expiry for abandoned/never-completed registrations.
+variable "entra_shim_registration_expiry_days" {
+  type    = number
+  default = 90
+}

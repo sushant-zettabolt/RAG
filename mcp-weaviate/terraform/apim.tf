@@ -6,6 +6,14 @@ resource "azurerm_api_management" "apim" {
   publisher_email     = var.apim_publisher_email
   sku_name            = var.apim_sku # Developer_1 (dev) or Premium_1 (prod, VNet)
   tags                = var.tags
+
+  # Needed only by the Entra DCR shim path (entra_shim.tf): lets APIM read the
+  # introspect/admin shared secrets straight from Key Vault via named values, instead
+  # of the secret ever being passed through a Terraform template variable. Harmless
+  # and unused when entra_dcr_shim_enabled is false.
+  identity {
+    type = "SystemAssigned"
+  }
 }
 
 resource "azurerm_api_management_api" "mcp" {
@@ -30,17 +38,22 @@ locals {
   # MANDATORY here (unlike the old single /mcp/): a missing token is 401, and a token
   # whose groups claim lacks THIS group is 403.
   #
-  # Two auth variants, chosen by whether OAuth (WorkOS) is enabled:
-  #   * oauth off  -> pol-group: validate an ENTRA token, check the group's object-ID GUID.
-  #   * oauth on   -> pol-group-workos: validate a WORKOS token, check the group NAME, and
-  #                   401s carry WWW-Authenticate so the client discovers the auth server.
-  # See DESIGN-oauth-workos.md. local.oauth_enabled is defined in oauth.tf.
+  # Three auth variants (mutually exclusive — entra_shim.tf's precondition enforces
+  # entra_dcr_shim_enabled and workos_issuer can't both be set):
+  #   * neither on         -> pol-group: validate an ENTRA token, check the group's object-ID GUID.
+  #   * workos_issuer set  -> pol-group-workos: validate a WORKOS token, check the group NAME.
+  #   * entra shim enabled -> pol-group-entra-shim: no local JWT validation at all — the
+  #                           bearer token is OPAQUE, so APIM calls the shim's own
+  #                           /introspect on every request instead. See
+  #                           DESIGN-oauth-entra-dcr-shim.md §6/§7.
+  # local.oauth_enabled (WorkOS) is defined in oauth.tf; local.shim_enabled (Entra shim)
+  # is defined in entra_shim.tf.
   group_ops = {
     for pair in setproduct(var.security_groups, local.mcp_methods) :
     "mcp-${lower(pair[0])}-${lower(pair[1])}" => {
       method = pair[1]
       url    = "/mcp/${pair[0]}/"
-      policy = local.oauth_enabled ? "group-workos" : "group"
+      policy = local.oauth_enabled ? "group-workos" : (local.shim_enabled ? "group-entra-shim" : "group")
       vars = local.oauth_enabled ? {
         issuer       = var.workos_issuer
         audience     = var.workos_audience
@@ -48,12 +61,19 @@ locals {
         role_slug    = lookup(var.workos_role_slugs, pair[0], "org-${lower(pair[0])}")
         calls        = var.rate_limit_retrieve
         prm_url      = "${azurerm_api_management.apim.gateway_url}/.well-known/oauth-protected-resource"
-        } : {
-        tenant_id       = data.azurerm_client_config.current.tenant_id
-        api_app_id      = azuread_application.api.client_id
-        group_object_id = azuread_group.security[pair[0]].object_id
-        calls           = var.rate_limit_retrieve
-      }
+        } : (local.shim_enabled ? {
+          introspect_url            = "https://${azurerm_container_app.entra_shim[0].ingress[0].fqdn}/introspect"
+          shared_secret_named_value = azurerm_api_management_named_value.shim_introspect_secret[0].name
+          introspect_cache_seconds  = 5 # DESIGN-oauth-entra-dcr-shim.md §6 decision: short TTL, not zero
+          role_name                 = pair[0]
+          calls                     = var.rate_limit_retrieve
+          prm_url                   = "${azurerm_api_management.apim.gateway_url}/.well-known/oauth-protected-resource"
+          } : {
+          tenant_id       = data.azurerm_client_config.current.tenant_id
+          api_app_id      = azuread_application.api.client_id
+          group_object_id = azuread_group.security[pair[0]].object_id
+          calls           = var.rate_limit_retrieve
+      })
     }
   }
 

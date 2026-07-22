@@ -1,0 +1,18 @@
+<!-- Pass-through mount for the shim's public OAuth endpoints: /register, /authorize,
+     /callback, /consent, /token (DESIGN-oauth-entra-dcr-shim.md §4). No APIM-level auth
+     — these are, by design, reachable before the caller has any token at all (that's
+     the whole point of DCR/PKCE). Security here is PKCE + the shim's own server-side
+     session/state correlation (app/pkce.py, app/state.py), not an APIM gate.
+     Per-IP rate limit blunts registration spam / brute-force guessing (§8) — cheap
+     defense in depth even though a spammed /register only creates rows in the shim's
+     own DB now (no real Entra objects), per §2's "much smaller blast radius" note. -->
+<policies>
+  <inbound>
+    <base />
+    <rate-limit-by-key calls="${calls}" renewal-period="60" counter-key="@(context.Request.IpAddress)" />
+  </inbound>
+  <backend>
+    <forward-request buffer-response="false" />
+  </backend>
+  <outbound><base /></outbound>
+</policies>

@@ -1,0 +1,21 @@
+<!-- Admin revoke operations (DESIGN-oauth-entra-dcr-shim.md §6's "instant, full-device"
+     and "instant, all-devices-for-a-user" layers). Gated by a SEPARATE shared secret
+     from /introspect's (entra_shim.tf: azurerm_key_vault_secret.shim_admin_secret),
+     sourced the same Key-Vault-backed-named-value way. This is a documented
+     implementation-level stopgap (§11) — swapping this for an Entra-authenticated
+     admin identity (e.g. requiring a caller's own Entra token with a dedicated
+     "ShimAdmin" App Role) is flagged as a follow-up hardening step before wide
+     production rollout, not done here to keep this build's scope to the core flow. -->
+<policies>
+  <inbound>
+    <base />
+    <rate-limit-by-key calls="30" renewal-period="60" counter-key="@(context.Request.IpAddress)" />
+    <set-header name="x-shim-admin-secret" exists-action="override">
+      <value>{{${admin_secret_named_value}}}</value>
+    </set-header>
+  </inbound>
+  <backend>
+    <forward-request buffer-response="false" />
+  </backend>
+  <outbound><base /></outbound>
+</policies>

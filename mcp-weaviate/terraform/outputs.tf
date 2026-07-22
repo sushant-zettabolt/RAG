@@ -16,3 +16,21 @@ output "vm_ssh_private_key" {
   value     = tls_private_key.vm.private_key_pem
   sensitive = true
 }
+
+# --- Entra DCR shim (only populated when entra_dcr_shim_enabled = true) ------------
+output "entra_shim_fqdn" {
+  value = local.shim_enabled ? azurerm_container_app.entra_shim[0].ingress[0].fqdn : null
+}
+output "entra_shim_issuer" {
+  value = local.shim_enabled ? local.shim_issuer : null
+}
+output "entra_shim_upstream_client_id" {
+  value = local.shim_enabled ? azuread_application.shim_upstream[0].client_id : null
+}
+# The offboarding/deprovision script (DESIGN-oauth-entra-dcr-shim.md §9) needs this to
+# call POST /admin/revoke-user via APIM. Not printed by default (sensitive) — retrieve
+# with `terraform output entra_shim_admin_subscription_key`.
+output "entra_shim_admin_subscription_key" {
+  value     = local.shim_enabled ? azurerm_api_management_subscription.shim_admin[0].primary_key : null
+  sensitive = true
+}

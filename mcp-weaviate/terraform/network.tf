@@ -30,6 +30,26 @@ resource "azurerm_subnet" "weaviate" {
   address_prefixes     = [var.subnet_weaviate_cidr]
 }
 
+# Delegated subnet for the entra-shim's Postgres Flexible Server (device registry —
+# DESIGN-oauth-entra-dcr-shim.md §6/§11 item 3). VNet-integrated rather than public, so
+# the DB holding envelope-encrypted refresh tokens for the whole org is never internet
+# reachable — only the shim container (same VNet) can reach it.
+resource "azurerm_subnet" "shim_db" {
+  count                = var.entra_dcr_shim_enabled ? 1 : 0
+  name                 = "snet-shim-db"
+  resource_group_name  = azurerm_resource_group.rg.name
+  virtual_network_name = azurerm_virtual_network.vnet.name
+  address_prefixes     = [var.subnet_shim_db_cidr]
+
+  delegation {
+    name = "shim-db-delegation"
+    service_delegation {
+      name    = "Microsoft.DBforPostgreSQL/flexibleServers"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
+}
+
 resource "azurerm_subnet" "pep" {
   name                              = "snet-pep"
   resource_group_name               = azurerm_resource_group.rg.name

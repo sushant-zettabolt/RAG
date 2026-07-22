@@ -1,5 +1,25 @@
 resource "random_uuid" "ingest_role" {}
 
+# One App Role per security group, only when the Entra DCR shim replaces WorkOS
+# (DESIGN-oauth-entra-dcr-shim.md §3, §9). App Roles produce a `roles` claim with plain
+# string values (e.g. literal "UG1") — unlike group_membership_claims below (GUIDs, and
+# a ~200-group cliff), and this survives the resource-app/client-app split the shim
+# introduces (confirmed via Microsoft docs + damienbod.com). Assignment is per-user
+# (POST /users/{id}/appRoleAssignments, §9), not per-group — no P1/Premium licensing
+# needed, deliberately, to stay on Free tier.
+resource "random_uuid" "app_role" {
+  for_each = var.entra_dcr_shim_enabled ? toset(var.security_groups) : toset([])
+}
+
+# The shim's own custom delegated scope — what the static upstream client app requests
+# access to (identity.tf's azuread_application.shim_upstream, in entra_shim.tf). The
+# App Role assignment above is what actually lands in the `roles` claim; this scope is
+# what lets Entra's consent screen show up at all for that client (§5's "Entra's own
+# consent, once per user, ever").
+resource "random_uuid" "shim_access_scope" {
+  count = var.entra_dcr_shim_enabled ? 1 : 0
+}
+
 resource "azuread_application" "api" {
   display_name            = "${var.prefix}-api"
   sign_in_audience        = "AzureADMyOrg"
@@ -12,6 +32,34 @@ resource "azuread_application" "api" {
     enabled              = true
     id                   = random_uuid.ingest_role.result
     value                = "Ingest.Write"
+  }
+
+  dynamic "app_role" {
+    for_each = var.entra_dcr_shim_enabled ? var.security_groups : []
+    content {
+      allowed_member_types = ["User"]
+      description          = "Access to the ${app_role.value} retrieval mount via the Entra DCR shim"
+      display_name         = app_role.value
+      enabled              = true
+      id                   = random_uuid.app_role[app_role.value].result
+      value                = app_role.value
+    }
+  }
+
+  dynamic "api" {
+    for_each = var.entra_dcr_shim_enabled ? [1] : []
+    content {
+      oauth2_permission_scope {
+        admin_consent_description  = "Allow the app to access MCP Weaviate as the signed-in user"
+        admin_consent_display_name = "Access MCP Weaviate"
+        id                         = random_uuid.shim_access_scope[0].result
+        type                       = "User"
+        user_consent_description   = "Allow this app to access MCP Weaviate on your behalf"
+        user_consent_display_name  = "Access MCP Weaviate"
+        value                      = "access_as_user"
+        enabled                    = true
+      }
+    }
   }
 }
 

@@ -1,0 +1,85 @@
+<!-- One security group's retrieval mount (/mcp/<group>/), Entra-DCR-shim variant.
+     Used when var.entra_dcr_shim_enabled is true (see entra_shim.tf /
+     DESIGN-oauth-entra-dcr-shim.md). Differs from pol-group-workos.xml.tftpl:
+       * no local validate-jwt at all — the bearer token is OPAQUE (meaningless outside
+         the shim's own DB), so APIM calls the shim's own POST /introspect on every
+         request instead of doing local JWT/JWKS validation (§6/§7).
+       * introspection responses are cached for a short TTL (§6 decision: a few seconds,
+         not zero) rather than validated locally with no caching at all, trading a tiny
+         amount of revocation latency for real throughput headroom.
+       * rate-limit-by-key is keyed on the `sub` FIELD FROM THE INTROSPECTION RESPONSE,
+         not the bearer token string — the opaque access token rotates on every refresh
+         (~15 min), so keying on the token itself would silently reset each user's quota
+         every refresh (a real bug caught in the 2026-07-22 security review, §7).
+     Escaped &quot; are C# strings inside XML attrs. -->
+<policies>
+  <inbound>
+    <base />
+    <!-- No Authorization at all -> 401 that points the client at the metadata doc. -->
+    <choose>
+      <when condition="@(!context.Request.Headers.ContainsKey(&quot;Authorization&quot;))">
+        <return-response>
+          <set-status code="401" reason="Unauthorized" />
+          <set-header name="WWW-Authenticate" exists-action="override">
+            <value>Bearer resource_metadata="${prm_url}"</value>
+          </set-header>
+          <set-body>{ "error": "unauthorized", "error_description": "authentication required" }</set-body>
+        </return-response>
+      </when>
+    </choose>
+    <set-variable name="bearerToken" value="@(context.Request.Headers.GetValueOrDefault(&quot;Authorization&quot;,&quot;&quot;).Replace(&quot;Bearer &quot;,&quot;&quot;))" />
+    <!-- Cache key includes the token itself so each device's introspection result is
+         cached independently; TTL is the §6 decision (short, not zero — see
+         entra_shim.tf's introspect_cache_ttl_seconds). Instant, full-device and
+         all-devices-for-a-user revocation both purge this cache explicitly via the
+         admin revoke actions (§6) rather than only relying on TTL expiry. -->
+    <cache-lookup-value key="@(&quot;introspect-&quot; + (string)context.Variables[&quot;bearerToken&quot;])" variable-name="introspectResult" />
+    <choose>
+      <when condition="@(!context.Variables.ContainsKey(&quot;introspectResult&quot;))">
+        <send-request mode="new" response-variable-name="introspectResponse" timeout="5" ignore-error="false">
+          <set-url>${introspect_url}</set-url>
+          <set-method>POST</set-method>
+          <set-header name="Content-Type" exists-action="override"><value>application/json</value></set-header>
+          <set-header name="x-shim-secret" exists-action="override"><value>{{${shared_secret_named_value}}}</value></set-header>
+          <set-body>@("{\"token\":\"" + (string)context.Variables["bearerToken"] + "\"}")</set-body>
+        </send-request>
+        <set-variable name="introspectResult" value="@(((IResponse)context.Variables[&quot;introspectResponse&quot;]).Body.As<JObject>())" />
+        <cache-store-value key="@(&quot;introspect-&quot; + (string)context.Variables[&quot;bearerToken&quot;])" value="@((JObject)context.Variables[&quot;introspectResult&quot;])" duration="${introspect_cache_seconds}" />
+      </when>
+    </choose>
+    <!-- Present-but-inactive/unknown token -> 401. -->
+    <choose>
+      <when condition="@(!(bool)((JObject)context.Variables[&quot;introspectResult&quot;])[&quot;active&quot;])">
+        <return-response><set-status code="401" reason="Unauthorized" /></return-response>
+      </when>
+    </choose>
+    <!-- Per-group gate: forbidden unless the introspection response's roles carry
+         THIS group's name. -->
+    <choose>
+      <when condition="@{
+          var result = (JObject)context.Variables[&quot;introspectResult&quot;];
+          var roles = result[&quot;roles&quot;]?.ToObject<string[]>() ?? new string[0];
+          return !roles.Contains(&quot;${role_name}&quot;);
+      }">
+        <return-response><set-status code="403" reason="Forbidden" /></return-response>
+      </when>
+    </choose>
+    <!-- Keyed on `sub` (from the introspection response), NOT the bearer token — the
+         opaque token rotates every refresh, so a token-keyed limit would silently
+         reset the user's quota on every refresh (§7 fix). -->
+    <rate-limit-by-key calls="${calls}" renewal-period="60"
+        counter-key="@(((JObject)context.Variables[&quot;introspectResult&quot;])[&quot;sub&quot;]?.ToString() ?? context.Request.IpAddress)" />
+    <set-header name="X-Auth-Groups" exists-action="override">
+      <value>@{
+        var result = (JObject)context.Variables["introspectResult"];
+        var roles = result["roles"]?.ToObject<string[]>() ?? new string[0];
+        return string.Join(",", roles);
+      }</value>
+    </set-header>
+    <set-header name="Authorization" exists-action="delete" />
+  </inbound>
+  <backend>
+    <forward-request buffer-response="false" />
+  </backend>
+  <outbound><base /></outbound>
+</policies>
