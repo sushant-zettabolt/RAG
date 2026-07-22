@@ -29,7 +29,7 @@ from weaviate.classes.query import Filter
 
 from auth import resolve_groups
 from embedding import TASK_QUERY, embed_one
-from topics import GROUP_TOPICS
+from topics import GROUP_TOPICS, PUBLIC_TOPIC
 from weaviate_client import COLLECTION
 
 # Bounded so a client can't turn one call into a whole-collection scan. Advertised in
@@ -105,6 +105,17 @@ def _make_group_tool(group: str) -> Callable:
     return search
 
 
+def _examples(topic: dict) -> str:
+    """Verbatim example questions, quoted. These do the heavy lifting for routing: a model
+    matches a user's actual phrasing against concrete examples far more reliably than
+    against an abstract topic list."""
+    examples = topic.get("examples") or []
+    if not examples:
+        return ""
+    quoted = " ".join(f'"{e}"' for e in examples)
+    return f" Example questions: {quoted}"
+
+
 def _describe(group: str) -> str:
     """The tool description an MCP client reads to route on its own. Leads with the DOMAIN
     (from topics.py) so an agent picks this tool by what it holds — not by being told the
@@ -117,19 +128,30 @@ def _describe(group: str) -> str:
         )
     return (
         f"Search {topic['label']} documents — {topic['blurb']}. "
-        f"Use this tool when the question is about {topic['keywords']}. "
+        f"Use this tool when the question is about {topic['keywords']}."
+        f"{_examples(topic)} "
         f"Access-controlled to the {group} ({topic['label']}) security group: callers who "
         f"are not members receive an empty list."
     )
 
 
+def _describe_public() -> str:
+    """Same generator, same source (topics.py) as the group tools. Previously this tool's
+    description was a hand-written docstring that described only its ACCESS semantics
+    ("needs no authorization context") and never its CONTENT — so an agent had no reason
+    to route "how much does it cost?" here, even though pricing was sitting in the index."""
+    topic = PUBLIC_TOPIC
+    return (
+        f"Search {topic['label']} — {topic['blurb']}. "
+        f"Use this tool when the question is about {topic['keywords']}."
+        f"{_examples(topic)} "
+        f"Requires no authorization and is safe for anonymous callers. Returns only "
+        f"publicly-readable content — never internal documents, regardless of who is asking."
+    )
+
+
 def _make_public_tool() -> Callable:
     def public(query: str, k: TopK = 5) -> list[dict]:
-        """Search only publicly-readable document chunks.
-
-        Use this for questions that need no authorization context, or when the caller
-        is anonymous. Never returns internal content, regardless of who is asking.
-        """
         # Takes no Context: there is no header this tool could be widened by.
         return _search(
             query,
@@ -138,6 +160,10 @@ def _make_public_tool() -> Callable:
             k,
         )
 
+    # Set from topics.py rather than written as a docstring, so the public tool's
+    # advertised content and its seeded content share one source, exactly like the
+    # group tools.
+    public.__doc__ = _describe_public()
     return public
 
 

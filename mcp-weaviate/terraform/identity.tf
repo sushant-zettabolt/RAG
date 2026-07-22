@@ -49,6 +49,15 @@ resource "azuread_application" "api" {
   dynamic "api" {
     for_each = var.entra_dcr_shim_enabled ? [1] : []
     content {
+      # Without this, Entra issues v1.0-format access tokens for this custom API by
+      # default (accessTokenAcceptedVersion defaults to null/v1 even though /authorize
+      # and /token go through the v2.0 endpoint) — issuer would be
+      # "https://sts.windows.net/<tenant>/", not "https://login.microsoftonline.com/
+      # <tenant>/v2.0" as entra_client.py's extract_claims expects. Hit live 2026-07-22:
+      # a real login succeeded all the way through Entra and the token exchange, then
+      # 500'd on jwt.InvalidIssuerError at claims extraction. Forcing v2 here keeps the
+      # issuer consistent with what the code validates against.
+      requested_access_token_version = 2
       oauth2_permission_scope {
         admin_consent_description  = "Allow the app to access MCP Weaviate as the signed-in user"
         admin_consent_display_name = "Access MCP Weaviate"
@@ -61,6 +70,16 @@ resource "azuread_application" "api" {
       }
     }
   }
+
+  lifecycle {
+    # identifier_uris is owned by the separate azuread_application_identifier_uri.api
+    # resource below (worked around here because a resource can't self-reference its
+    # own client_id to build "api://<client_id>" inline). Without this, this resource
+    # periodically reconciles identifier_uris back to what ITS OWN block declares
+    # (nothing) and plans to strip the URI the shim's OAuth scope depends on — caught
+    # live 2026-07-22 in a real `terraform plan`, before it could be applied.
+    ignore_changes = [identifier_uris]
+  }
 }
 
 resource "azuread_application_identifier_uri" "api" {
@@ -70,6 +89,28 @@ resource "azuread_application_identifier_uri" "api" {
 
 resource "azuread_service_principal" "api" {
   client_id = azuread_application.api.client_id
+}
+
+# Let the Azure CLI mint tokens for this API without an interactive consent prompt.
+#
+# Seeding (mcp/app/seed.py) and any manual `/ingest` call get their bearer token from
+# `az account get-access-token --resource api://<api_app_id>`. Without pre-authorization
+# that fails with AADSTS65001 ("the user or administrator has not consented to use the
+# application with ID 04b07795-... named 'Microsoft Azure CLI'") — hit live 2026-07-22
+# while validating the seeding path. The documented workaround is an interactive
+# `az login --scope api://<id>/.default`, which works but is a manual step every operator
+# would rediscover the hard way; pre-authorizing here makes it reproducible instead.
+#
+# 04b07795-8ddb-461a-bbee-02f9e1bf7b46 is Microsoft's fixed, well-known Azure CLI client
+# ID — identical in every tenant. This grants the CLI only the delegated access_as_user
+# scope, so it can obtain a token AS the signed-in user; it confers no permission by
+# itself. What the token may actually do is still decided by that user's App Role
+# assignments (Ingest.Write for /ingest, UG1..UG4 for retrieval).
+resource "azuread_application_pre_authorized" "azure_cli" {
+  count                = var.entra_dcr_shim_enabled ? 1 : 0
+  application_id       = azuread_application.api.id
+  authorized_client_id = "04b07795-8ddb-461a-bbee-02f9e1bf7b46"
+  permission_ids       = [random_uuid.shim_access_scope[0].result]
 }
 
 # The security groups documents are tagged with. Creating them here is what makes the

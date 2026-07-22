@@ -194,15 +194,55 @@ Entra, so there's nothing equivalent to `WORKOS-SETUP.md` to do first. Full desi
    Get your `oid` from a decoded token (jwt.ms) or `az ad user show --id <upn> --query id -o tsv`.
    Immediately retry a tool call — expect an instant 401, not an eventual one.
 
-7. **Rollback if anything's wrong**: flip `entra_dcr_shim_enabled = false`, restore
+7. **Seed the cloud** so tools return real content instead of `[]` (see the Data note
+   below for the mechanics). You need the **Ingest.Write** app role in addition to a
+   group role — they are separate assignments:
+   ```bash
+   MY_OID=$(az ad signed-in-user show --query id -o tsv)
+   API=$(terraform -chdir=terraform output -raw api_app_id)
+   SP=$(az ad sp show --id "$API" --query id -o tsv)
+   ROLE=$(az ad app show --id "$API" --query "appRoles[?value=='Ingest.Write'].id | [0]" -o tsv)
+   az rest --method post \
+     --url "https://graph.microsoft.com/v1.0/users/$MY_OID/appRoleAssignments" \
+     --body "{\"principalId\":\"$MY_OID\",\"resourceId\":\"$SP\",\"appRoleId\":\"$ROLE\"}"
+   ```
+   Then verify the token actually carries the role **before** seeding — consent success
+   and role presence are two different things, and a token missing `roles` 403s at the
+   ingest policy:
+   ```bash
+   TOK=$(az account get-access-token --resource "api://$API" --query accessToken -o tsv)
+   python3 -c "import sys,json,base64;p=sys.argv[1].split('.')[1];p+='='*(-len(p)%4);\
+c=json.loads(base64.urlsafe_b64decode(p));print('aud',c.get('aud'));print('roles',c.get('roles'))" "$TOK"
+   ```
+   Expect `roles` to include `Ingest.Write`. Azure AD changes take a minute or two to
+   propagate — if it's missing right after assignment, wait and re-mint before assuming
+   something is broken.
+
+8. **Rollback if anything's wrong**: flip `entra_dcr_shim_enabled = false`, restore
    `workos_issuer`, `make deploy`. WorkOS's Terraform was never touched by this path and
    comes back as-is.
 
-**What this table can't cover**: actual Entra consent-screen behavior, real JWKS signature
-validation, real Graph role-propagation timing, and whether the Postgres/VNet/DNS Terraform
-comes up clean — none of that is verifiable without this actual `make deploy` + a real
-login. Report back what you see so any gaps can get fixed against reality, the same way
-Path B's claim shape got fixed after a real decoded token came back.
+### Path C gotchas — all of these were hit live on 2026-07-22, all now fixed in code
+
+Listed because a fresh `apply` into a **new tenant** will re-encounter the environmental
+ones, and because each cost a deploy cycle to find. Nothing here needs action on an
+existing deployment; it's a map of why the config looks the way it does.
+
+| Symptom | Cause | Where it's fixed |
+|---|---|---|
+| `HTTP 404 ... Invalid OAuth error response` at discovery | RFC 8414 §3.1: when the issuer has a path, the well-known segment is **inserted** (`/.well-known/oauth-authorization-server/shim-oauth`), not appended | `entra_shim.tf` AS-metadata `url_template` |
+| `redirect_uri 'http://localhost:PORT/callback' rejected` | Claude Code's real client sends `localhost`, not an IP literal; strict RFC 8252 §7.3 reading rejected it | `entra-shim/app/redirect_uri.py` |
+| `redirect_uri not registered` on a later login | Native clients bind an **ephemeral** callback port; RFC 8252 §7.3 requires allowing any port for loopback | `redirect_uri.matches_registered` |
+| `RBAC: access denied` in the browser after Entra login | Entra redirects the **user's browser** to the callback, but it pointed at the container FQDN, whose ingress only allows APIM's IPs | `entra_shim.tf` — callback goes through APIM |
+| `jwt InvalidIssuerError` | Entra issues **v1-format** tokens by default (`iss` = `sts.windows.net`) even via the v2 endpoint | `identity.tf` `requested_access_token_version = 2` |
+| `jwt InvalidAudienceError` (right after the above) | v2 tokens carry the **bare app ID** as `aud`, not `api://<id>` | `entra-shim/app/entra_client.py` |
+| `/ingest` 401s once the shim is enabled | Same v1/v2 split — the ingest policy only listed the v1 issuer/audience pair | `pol-ingest.xml.tftpl` (now accepts both) |
+| `AADSTS65001` minting an ingest token | Azure CLI isn't consented for a custom API by default | `identity.tf` `azuread_application_pre_authorized.azure_cli`; manual escape hatch: `az login --scope "api://<api_app_id>/.default"` |
+| Code edits don't reach the cloud | Image builds re-trigger only on a **tag change** or Dockerfile edit, not source edits | bump `mcp_image_tag` / `entra_shim_image_tag` in tfvars |
+
+**What still can't be verified without a real login**: Entra's consent-screen behavior and
+Graph role-propagation timing. Everything else in the chain now has either a test or a
+live-verified fix behind it.
 
 ---
 
@@ -221,10 +261,26 @@ INGEST=$(az account get-access-token --resource "api://$API" --query accessToken
 
 docker compose -f local/docker-compose.yml exec -T \
   -e MCP_URL="$APIM" -e INGEST_TOKEN="$INGEST" mcp python seed.py
-# -> seed: 200 {'ingested': 14}
+# -> seeding 29 chunks: 5 public + 6 UG1, 6 UG2, 6 UG3, 6 UG4
+# -> seed: 200 {'ingested': 29}
 ```
-Now a `UG1` member asking *"how much revenue last quarter?"* gets the Q2 earnings chunk, and
-Claude picks the tool from its description — no "use the UG1 tool" needed.
+Now a `UG1` member asking *"how much revenue last quarter?"* gets the Q1/Q2 earnings chunk,
+and Claude picks the tool from its description — no "use the UG1 tool" needed.
+
+> ⚠️ **Seeding is additive, not an upsert.** Each run inserts fresh objects, so running it
+> twice gives you duplicate chunks (and doubled-looking results). To reseed cleanly, delete
+> the `DocumentChunk` collection first and let the service recreate it.
+
+> The local container does the embedding and bakes its code at **build** time
+> (`build: ../mcp`), so after editing anything under `mcp/app/` run
+> `docker compose -f local/docker-compose.yml up -d --build` before seeding, or you will
+> seed the old content.
+
+**Content ↔ tool-description contract:** `mcp/app/topics.py` is the single source for both
+the seeded chunks and the tool descriptions an agent routes on (including the public tool),
+so the two cannot drift. Each entry carries `label`/`blurb`/`keywords`/`examples`/`docs`,
+and every claim in the first four must be answerable from that entry's own `docs`. If you
+add a domain or reword a description, update the chunks in the same edit.
 
 > You do **not** need data to validate RBAC — the **401 vs 403 vs 200** distinction is the
 > test and works on an empty DB. Seed only when you want the tools to return real content.

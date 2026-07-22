@@ -32,7 +32,9 @@ import consent as consent_module
 import db
 import entra_client
 import pkce
-import redirect_uri
+# Aliased: /authorize's `redirect_uri` query parameter would otherwise shadow the
+# module name inside that handler.
+import redirect_uri as redirect_uri_policy
 import rotation
 import tokens as tokens_module
 from config import get_settings
@@ -69,7 +71,7 @@ class RegisterRequest(BaseModel):
 @app.post("/register")
 def register(body: RegisterRequest):
     try:
-        redirect_uri.validate_redirect_uris(body.redirect_uris)
+        redirect_uri_policy.validate_redirect_uris(body.redirect_uris)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -120,7 +122,9 @@ def authorize(
         if device is None or device.revoked:
             raise HTTPException(status_code=400, detail="unknown or revoked client_id")
         registered_uris = json.loads(device.redirect_uris_json)
-        if redirect_uri not in registered_uris:
+        # Port-flexible for loopback URIs per RFC 8252 §7.3 — the client's ephemeral
+        # callback port may differ from the one registered (see redirect_uri.py).
+        if not redirect_uri_policy.matches_registered(redirect_uri, registered_uris):
             raise HTTPException(status_code=400, detail="redirect_uri not registered")
 
         session_key = generate_session_key()
@@ -171,10 +175,19 @@ def callback(code: str, state: str):
 
         claims = entra_client.extract_claims(settings, token_response["access_token"])
 
+        # A missing refresh_token means offline_access wasn't actually granted — fail
+        # with a diagnosable 502, not a KeyError->500 (pipeline trace, 2026-07-22).
+        entra_refresh_token = token_response.get("refresh_token")
+        if not entra_refresh_token:
+            raise HTTPException(
+                status_code=502,
+                detail="Entra returned no refresh_token — offline_access consent missing?",
+            )
+
         device = s.get(db.Device, row.client_id)
         kek = get_kek()
         record = new_encrypted_record(
-            token_response["access_token"], token_response["refresh_token"], kek
+            token_response["access_token"], entra_refresh_token, kek
         )
         device.wrapped_dek = record["wrapped_dek"]
         device.access_token_ciphertext = record["access_token_ciphertext"]
@@ -191,7 +204,13 @@ def callback(code: str, state: str):
 
     if first_login:
         # §5/§8: the shim's own per-device consent, CSRF-bound to this session_key.
-        return HTMLResponse(consent_module.render_consent_page(row.session_key, row.client_id))
+        # The form action must be the ABSOLUTE APIM-routed URL: this page is served at
+        # <base>/callback, and a root-relative "/consent" would post to the gateway
+        # root (missing the /shim-oauth API prefix) -> 404 (pipeline trace, 2026-07-22).
+        return HTMLResponse(consent_module.render_consent_page(
+            row.session_key, row.client_id,
+            action_url=f"{settings.shim_public_base_url}/consent",
+        ))
 
     return _issue_shim_auth_code_and_redirect(row.session_key)
 
@@ -247,7 +266,24 @@ class TokenRequest(BaseModel):
 
 
 @app.post("/token")
-def token(body: TokenRequest):
+async def token(request: Request):
+    """RFC 6749 §4.1.3/§6: token requests arrive as application/x-www-form-urlencoded —
+    that is what Claude Code's MCP SDK (and any standard OAuth client) actually sends.
+    JSON is also accepted (unit tests, nonstandard clients). Caught in the 2026-07-22
+    full-pipeline trace BEFORE it failed live: the original JSON-only Pydantic body
+    would have 422'd the first real token exchange right after the callback fixes."""
+    content_type = request.headers.get("content-type", "")
+    if content_type.startswith("application/json"):
+        raw = dict(await request.json())
+    else:
+        raw = dict(await request.form())
+    body = TokenRequest(
+        grant_type=str(raw.get("grant_type") or ""),
+        code=raw.get("code"),
+        code_verifier=raw.get("code_verifier"),
+        refresh_token=raw.get("refresh_token"),
+        client_id=raw.get("client_id"),
+    )
     settings = get_settings()
     if body.grant_type == "authorization_code":
         return _handle_authorization_code_grant(settings, body)
@@ -325,7 +361,10 @@ def _handle_refresh_grant(settings, body: TokenRequest):
         # Re-extract claims on every refresh — the load-bearing step from §6 that makes
         # bounded role-change propagation real instead of a no-op.
         claims = entra_client.extract_claims(settings, refreshed["access_token"])
-        record = new_encrypted_record(refreshed["access_token"], refreshed["refresh_token"], kek)
+        # Entra MAY omit a new refresh_token on the refresh grant — the old one stays
+        # valid in that case, so fall back to it instead of KeyError->500.
+        new_entra_refresh = refreshed.get("refresh_token") or entra_refresh
+        record = new_encrypted_record(refreshed["access_token"], new_entra_refresh, kek)
         device.wrapped_dek = record["wrapped_dek"]
         device.access_token_ciphertext = record["access_token_ciphertext"]
         device.refresh_token_ciphertext = record["refresh_token_ciphertext"]

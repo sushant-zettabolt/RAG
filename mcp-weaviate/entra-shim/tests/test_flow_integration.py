@@ -13,7 +13,6 @@ is explicitly a stand-in for "only a real `terraform apply` + browser login can 
 this," per the design doc's own status notes.
 """
 import base64
-import json
 import os
 import sys
 
@@ -270,9 +269,63 @@ def test_admin_endpoints_require_admin_secret(client):
     assert resp.status_code == 403
 
 
-def test_register_rejects_localhost_hostname(client):
+def test_token_endpoint_accepts_form_encoding(client, monkeypatch):
+    # RFC 6749: real OAuth clients (Claude Code's MCP SDK included) POST the token
+    # request as application/x-www-form-urlencoded, not JSON.
+    c, main_module = client
+    client_id = _register(c)
+    callback_resp, verifier = _do_authorize_and_login(c, main_module, monkeypatch, client_id)
+    session_key = _extract_session_key(callback_resp.text)
+    consent_resp = c.post("/consent", data={"session_key": session_key}, follow_redirects=False)
+    shim_code = consent_resp.headers["location"].split("code=")[1].split("&")[0]
+
+    token_resp = c.post("/token", data={
+        "grant_type": "authorization_code",
+        "code": shim_code,
+        "code_verifier": verifier,
+    })
+    assert token_resp.status_code == 200, token_resp.text
+    assert "access_token" in token_resp.json()
+
+
+def test_authorize_allows_different_loopback_port_than_registered(client, monkeypatch):
+    # RFC 8252 §7.3: the client's ephemeral callback port may differ from the
+    # registered one — /authorize must accept it for loopback URIs.
+    c, main_module = client
+    client_id = _register(c)  # registered with port 5555
+    monkeypatch.setattr(main_module.entra_client, "exchange_code_for_tokens",
+                         lambda *a, **k: {"access_token": "a", "refresh_token": "r"})
+    monkeypatch.setattr(main_module.entra_client, "extract_claims",
+                         lambda *a, **k: {"sub": "u", "upn": "u@x", "roles": [], "exp": 9999999999})
+    resp = c.get("/authorize", params={
+        "client_id": client_id,
+        "redirect_uri": "http://127.0.0.1:6666/cb",  # different port than registered
+        "code_challenge": pkce_module.compute_s256_challenge("some-verifier-0123456789"),
+        "code_challenge_method": "S256",
+    }, follow_redirects=False)
+    assert resp.status_code == 302, resp.text
+
+
+def test_consent_page_form_action_is_absolute(client, monkeypatch):
+    # Served behind APIM at <base>/callback, a root-relative "/consent" action would
+    # post to the gateway root and 404 — the action must be the absolute APIM URL.
+    c, main_module = client
+    client_id = _register(c)
+    callback_resp, _ = _do_authorize_and_login(c, main_module, monkeypatch, client_id)
+    assert 'action="https://shim.example.com/consent"' in callback_resp.text
+
+
+def test_register_accepts_localhost_hostname(client):
+    # Confirmed live 2026-07-22: Claude Code's real MCP OAuth client sends
+    # `localhost`, not a raw IP literal (see redirect_uri.py) — must be accepted.
     c, main_module = client
     resp = c.post("/register", json={"redirect_uris": ["http://localhost:5555/cb"]})
+    assert resp.status_code == 201
+
+
+def test_register_rejects_non_loopback_hostname(client):
+    c, main_module = client
+    resp = c.post("/register", json={"redirect_uris": ["http://evil.com:5555/cb"]})
     assert resp.status_code == 400
 
 

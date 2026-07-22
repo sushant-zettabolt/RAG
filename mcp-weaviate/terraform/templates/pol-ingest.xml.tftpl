@@ -5,8 +5,23 @@
     <validate-jwt header-name="Authorization" failed-validation-httpcode="401"
         output-token-variable-name="jwt">
       <openid-config url="https://login.microsoftonline.com/${tenant_id}/v2.0/.well-known/openid-configuration" />
-      <audiences><audience>api://${api_app_id}</audience></audiences>
-      <issuers><issuer>https://sts.windows.net/${tenant_id}/</issuer></issuers>
+      <!-- BOTH token-version forms are accepted, because which one Entra mints depends
+           on a toggle elsewhere: identity.tf sets requested_access_token_version = 2 on
+           the resource app only when the Entra DCR shim is enabled. A v1 token carries
+           aud "api://<id>" + iss "sts.windows.net/<tenant>/"; a v2 token carries the
+           bare "<id>" + "login.microsoftonline.com/<tenant>/v2.0". Listing only the v1
+           pair (as this did) silently 401s every ingest the moment the shim is turned
+           on — which is exactly when you need to seed. Both are issued by the same
+           tenant for the same app, so accepting either is safe; the audience check is
+           what actually pins the token to this API. -->
+      <audiences>
+        <audience>api://${api_app_id}</audience>
+        <audience>${api_app_id}</audience>
+      </audiences>
+      <issuers>
+        <issuer>https://sts.windows.net/${tenant_id}/</issuer>
+        <issuer>https://login.microsoftonline.com/${tenant_id}/v2.0</issuer>
+      </issuers>
     </validate-jwt>
     <!-- Quotes are &quot; because this is an XML attribute: a literal " ends it early
          and APIM rejects the policy. Phrased with an early return to avoid && too. -->

@@ -237,9 +237,14 @@ policy keyed on the decoded token's `sub` today.
 
 ## 8. Security mitigations carried over from earlier planning
 
-- `redirect_uris` at `/register`: only accept literal loopback (`127.0.0.1`/`::1`, per
-  RFC 8252 §7.3 — not the `localhost` hostname, which has DNS-resolution edge cases).
-  Reject anything else.
+- `redirect_uris` at `/register`: only accept loopback forms — `127.0.0.1`, `::1`, and
+  `localhost` — reject anything else. Originally planned as IP-literals-only per RFC
+  8252 §7.3 (which flags `localhost` for DNS-resolution edge cases), but **corrected
+  2026-07-22 against a real client**: Claude Code's actual MCP OAuth client sends
+  `http://localhost:<port>/callback`, not an IP literal. Confirmed live (a real
+  first-login attempt hit `SDK auth failed: ... redirect_uri '...localhost...'
+  rejected` before this fix) rather than assumed — real client behavior overrides the
+  stricter theoretical recommendation, since rejecting it just breaks the feature.
 - Device-facing client is always public/PKCE-only (`token_endpoint_auth_method: none`),
   regardless of what a registration request asks for.
 - `/register` routed through APIM, reusing the existing rate-limit-by-key pattern

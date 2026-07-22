@@ -25,7 +25,16 @@ resource "azuread_application" "shim_upstream" {
   sign_in_audience = "AzureADMyOrg"
 
   web {
-    redirect_uris = ["https://${local.shim_fqdn_placeholder}/callback"]
+    # MUST go through APIM (local.shim_issuer), not the container's own raw FQDN.
+    # Entra redirects the USER'S BROWSER here after login — a direct browser
+    # navigation, not something APIM forwards on the container's behalf — and the
+    # container's ingress only allow-lists APIM's own IPs (see ip_security_restriction
+    # below). Pointing this at the container's FQDN directly caused a real, live
+    # "RBAC: access denied" failure (2026-07-22): the browser's request came from the
+    # user's own IP, not APIM's, and got rejected at the ingress layer before it ever
+    # reached the app. /callback is already a routed APIM operation (shim_oauth_ops
+    # below) — this just needed to actually use that path as the redirect target.
+    redirect_uris = ["${local.shim_issuer}/callback"]
   }
 
   required_resource_access {
@@ -35,15 +44,6 @@ resource "azuread_application" "shim_upstream" {
       type = "Scope"
     }
   }
-}
-
-# The container app's FQDN isn't known until after it's created, but the Entra app's
-# redirect_uri needs to be set before the container can use it. Both azurerm_container_app
-# and azuread_application in this file reference the same fixed, precomputed hostname
-# (derived from the resource name + suffix, matching how azurerm names Container Apps
-# FQDNs) so there's no circular dependency between the two resources.
-locals {
-  shim_fqdn_placeholder = local.shim_enabled ? "${var.prefix}-entra-shim.${azurerm_container_app_environment.cae.default_domain}" : ""
 }
 
 resource "azuread_application_password" "shim_upstream" {
@@ -158,6 +158,16 @@ resource "azurerm_postgresql_flexible_server" "shim" {
   public_network_access_enabled = false
 
   depends_on = [azurerm_private_dns_zone_virtual_network_link.shim_db]
+
+  lifecycle {
+    # `zone` isn't set here — Azure auto-assigns one at creation. The provider then
+    # tries to reconcile it back to null (nothing declared) on every plan, but errors
+    # on apply: zone can only change via a high_availability standby-zone exchange, not
+    # a plain update. Hit live 2026-07-22 mid-apply; same category of issue as
+    # identity.tf's identifier_uris fix — an Azure-assigned value this config never set
+    # intentionally, so stop trying to manage it.
+    ignore_changes = [zone]
+  }
 }
 
 resource "azurerm_postgresql_flexible_server_database" "shim" {
@@ -299,8 +309,11 @@ resource "azurerm_container_app" "entra_shim" {
         value = azuread_application.api.client_id
       }
       env {
+        # Must match azuread_application.shim_upstream's redirect_uris exactly (both
+        # derive from local.shim_issuer) — this is what the shim uses to build its own
+        # redirect_uri when talking to Entra (config.py's shim_callback_url property).
         name  = "SHIM_PUBLIC_BASE_URL"
-        value = "https://${local.shim_fqdn_placeholder}"
+        value = local.shim_issuer
       }
       env {
         name        = "SHIM_DATABASE_URL"
@@ -456,7 +469,13 @@ resource "azurerm_api_management_api_operation" "shim_oauth_as_metadata" {
   resource_group_name = azurerm_resource_group.rg.name
   display_name        = "OAuth Authorization Server Metadata (Entra shim)"
   method              = "GET"
-  url_template        = "/.well-known/oauth-authorization-server"
+  # RFC 8414 §3.1: since the issuer (local.shim_issuer) has a path component
+  # ("/shim-oauth"), the well-known suffix must be INSERTED between host and path, not
+  # appended after the full issuer URL — i.e. this exact location, not
+  # "/shim-oauth/.well-known/..." and not the bare "/.well-known/...". A real login
+  # attempt 404'd here before this fix (client correctly requested the spec location;
+  # this operation was registered at the wrong one).
+  url_template = "/.well-known/oauth-authorization-server/shim-oauth"
 }
 
 resource "azurerm_api_management_api_operation_policy" "shim_oauth_as_metadata" {

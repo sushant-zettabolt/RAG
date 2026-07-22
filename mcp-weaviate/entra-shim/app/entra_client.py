@@ -88,13 +88,20 @@ def extract_claims(settings: Settings, entra_access_token: str) -> dict:
     """Verify the Entra access token's signature via Entra's JWKS and pull sub/roles/exp.
     Called on BOTH the initial exchange and every refresh — this is the load-bearing
     "re-extracted on every exchange" rule from §6, implemented as one shared code path
-    so it can't drift between the two call sites."""
+    so it can't drift between the two call sites.
+
+    identity.tf forces requested_access_token_version = 2 on the resource app, so `aud`
+    is the bare application (client) ID — NOT the `api://<client_id>` URI form that a
+    v1.0-format token would carry. Hit live 2026-07-22: after fixing the issuer (same
+    v1/v2 confusion, one layer up), this was the very next failure —
+    jwt.InvalidAudienceError — for exactly the same underlying reason.
+    """
     signing_key = _jwks_client(settings).get_signing_key_from_jwt(entra_access_token)
     claims = jwt.decode(
         entra_access_token,
         signing_key.key,
         algorithms=["RS256"],
-        audience=f"api://{settings.entra_resource_app_id}",
+        audience=settings.entra_resource_app_id,
         issuer=f"https://login.microsoftonline.com/{settings.entra_tenant_id}/v2.0",
         options={"require": ["exp", "sub"]},
     )

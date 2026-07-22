@@ -11,9 +11,13 @@ correct session_key can only be produced by the shim's own page load.
 import html
 
 
-def render_consent_page(session_key: str, client_name: str) -> str:
+def render_consent_page(session_key: str, client_name: str, action_url: str = "/consent") -> str:
+    """action_url must be the absolute APIM-routed /consent URL when served behind the
+    gateway — the page renders at <base>/callback, so a root-relative "/consent" would
+    post to the gateway root and 404 (caught in the 2026-07-22 pipeline trace)."""
     safe_key = html.escape(session_key, quote=True)
     safe_name = html.escape(client_name or "a new device", quote=True)
+    safe_action = html.escape(action_url, quote=True)
     return f"""<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>Authorize device</title></head>
@@ -21,7 +25,7 @@ def render_consent_page(session_key: str, client_name: str) -> str:
   <h1>Authorize this device?</h1>
   <p>"{safe_name}" is requesting access to MCP Weaviate as you. This is a one-time
   confirmation for this device.</p>
-  <form method="post" action="/consent">
+  <form method="post" action="{safe_action}">
     <input type="hidden" name="session_key" value="{safe_key}">
     <button type="submit">Continue</button>
   </form>

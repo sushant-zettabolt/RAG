@@ -8,7 +8,7 @@
 # (UG1..) because verify.py and tests assert a mount returns its own group and no other.
 import os, requests
 from embedding import TASK_PASSAGE, embed
-from topics import GROUP_TOPICS, PUBLIC_DOCS
+from topics import GROUP_TOPICS, PUBLIC_TOPIC
 
 # Local: hit the container directly, no auth. Cloud: point MCP_URL at the APIM gateway and
 # set INGEST_TOKEN to a bearer with the Ingest.Write app role — APIM enforces it. Vectors
@@ -19,12 +19,16 @@ TOKEN = os.getenv("INGEST_TOKEN", "")
 HEADERS = {"Authorization": f"Bearer {TOKEN}"} if TOKEN else {}
 
 docs = [
-    {"content": text, "isPublic": True, "department": "Marketing", "sensitivityLabel": "public"}
-    for text in PUBLIC_DOCS
+    {"content": text, "isPublic": True, "department": PUBLIC_TOPIC["department"],
+     "sensitivityLabel": "public"}
+    for text in PUBLIC_TOPIC["docs"]
 ]
 for group, topic in GROUP_TOPICS.items():
     for text in topic["docs"]:
         docs.append({"content": text, "securityGroups": [group], "department": group})
+
+print(f"seeding {len(docs)} chunks: {len(PUBLIC_TOPIC['docs'])} public + "
+      + ", ".join(f"{len(t['docs'])} {g}" for g, t in GROUP_TOPICS.items()))
 
 vectors = embed([d["content"] for d in docs], TASK_PASSAGE)
 items = [{**d, "vector": v} for d, v in zip(docs, vectors)]

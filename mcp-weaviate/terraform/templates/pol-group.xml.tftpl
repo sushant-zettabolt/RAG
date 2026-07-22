@@ -17,8 +17,16 @@
     <validate-jwt header-name="Authorization" failed-validation-httpcode="401"
         output-token-variable-name="jwt">
       <openid-config url="https://login.microsoftonline.com/${tenant_id}/v2.0/.well-known/openid-configuration" />
-      <audiences><audience>api://${api_app_id}</audience></audiences>
-      <issuers><issuer>https://sts.windows.net/${tenant_id}/</issuer></issuers>
+      <!-- Both v1 and v2 token forms accepted — see pol-ingest.xml.tftpl for why
+           (requested_access_token_version flips with the Entra DCR shim toggle). -->
+      <audiences>
+        <audience>api://${api_app_id}</audience>
+        <audience>${api_app_id}</audience>
+      </audiences>
+      <issuers>
+        <issuer>https://sts.windows.net/${tenant_id}/</issuer>
+        <issuer>https://login.microsoftonline.com/${tenant_id}/v2.0</issuer>
+      </issuers>
     </validate-jwt>
     <!-- The per-group gate. Structurally identical to the Ingest.Write role check in
          pol-ingest, but against the groups claim: forbidden unless it carries THIS

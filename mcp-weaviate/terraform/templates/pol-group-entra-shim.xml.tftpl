@@ -33,9 +33,9 @@
          entra_shim.tf's introspect_cache_ttl_seconds). Instant, full-device and
          all-devices-for-a-user revocation both purge this cache explicitly via the
          admin revoke actions (§6) rather than only relying on TTL expiry. -->
-    <cache-lookup-value key="@(&quot;introspect-&quot; + (string)context.Variables[&quot;bearerToken&quot;])" variable-name="introspectResult" />
+    <cache-lookup-value key="@(&quot;introspect-&quot; + (string)context.Variables[&quot;bearerToken&quot;])" variable-name="introspectJson" />
     <choose>
-      <when condition="@(!context.Variables.ContainsKey(&quot;introspectResult&quot;))">
+      <when condition="@(!context.Variables.ContainsKey(&quot;introspectJson&quot;))">
         <send-request mode="new" response-variable-name="introspectResponse" timeout="5" ignore-error="false">
           <set-url>${introspect_url}</set-url>
           <set-method>POST</set-method>
@@ -43,14 +43,24 @@
           <set-header name="x-shim-secret" exists-action="override"><value>{{${shared_secret_named_value}}}</value></set-header>
           <set-body>@("{\"token\":\"" + (string)context.Variables["bearerToken"] + "\"}")</set-body>
         </send-request>
-        <set-variable name="introspectResult" value="@(((IResponse)context.Variables[&quot;introspectResponse&quot;]).Body.As<JObject>())" />
-        <cache-store-value key="@(&quot;introspect-&quot; + (string)context.Variables[&quot;bearerToken&quot;])" value="@((JObject)context.Variables[&quot;introspectResult&quot;])" duration="${introspect_cache_seconds}" />
+        <!-- Cache the raw JSON STRING, not a JObject — strings round-trip through any
+             cache backend; JObject serialization is not guaranteed. -->
+        <set-variable name="introspectJson" value="@(((IResponse)context.Variables[&quot;introspectResponse&quot;]).Body.As<string>())" />
+        <cache-store-value key="@(&quot;introspect-&quot; + (string)context.Variables[&quot;bearerToken&quot;])" value="@((string)context.Variables[&quot;introspectJson&quot;])" duration="${introspect_cache_seconds}" />
       </when>
     </choose>
-    <!-- Present-but-inactive/unknown token -> 401. -->
+    <set-variable name="introspectResult" value="@(JObject.Parse((string)context.Variables[&quot;introspectJson&quot;]))" />
+    <!-- Present-but-inactive/unknown token -> 401, WITH the metadata pointer so a
+         client holding a revoked/expired opaque token can rediscover and re-auth
+         instead of dead-ending. -->
     <choose>
       <when condition="@(!(bool)((JObject)context.Variables[&quot;introspectResult&quot;])[&quot;active&quot;])">
-        <return-response><set-status code="401" reason="Unauthorized" /></return-response>
+        <return-response>
+          <set-status code="401" reason="Unauthorized" />
+          <set-header name="WWW-Authenticate" exists-action="override">
+            <value>Bearer resource_metadata="${prm_url}"</value>
+          </set-header>
+        </return-response>
       </when>
     </choose>
     <!-- Per-group gate: forbidden unless the introspection response's roles carry
