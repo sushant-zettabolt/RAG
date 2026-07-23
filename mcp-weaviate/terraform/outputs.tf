@@ -4,7 +4,16 @@ output "mcp_fqdn" { value = azurerm_container_app.mcp.ingress[0].fqdn }
 output "weaviate_private_ip" { value = var.weaviate_private_ip }
 output "key_vault_name" { value = azurerm_key_vault.kv.name }
 output "api_app_id" { value = azuread_application.api.client_id }
-# name => Entra object ID. Assign users to these groups in Entra to grant retrieval access.
+# name => Entra object ID.
+#
+# ONLY meaningful when entra_dcr_shim_enabled = false AND workos_issuer = "" — i.e. the
+# plain Entra-bearer path, where APIM forwards the token's `groups` claim (GUIDs) and
+# mcp.tf's GROUP_MAP translates them back to names.
+#
+# Under the shim (the deployed path) these groups are INERT: nothing reads the `groups`
+# claim, and authorization comes entirely from App Role assignments on azuread_application
+# .api — see IDENTITY-AND-ONBOARDING.md §1. Adding a user to one of these groups instead
+# of assigning them the role produces a successful login followed by a silent 403.
 output "security_group_ids" {
   value = { for name, g in azuread_group.security : name => g.object_id }
 }

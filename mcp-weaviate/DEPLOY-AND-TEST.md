@@ -11,14 +11,19 @@ Self-contained runbook. Branch `feat/mcp-oauth-entra-bridge`.
   passes with OAuth off and on. **Not deploy-verified yet** (no local APIM). Real DCR+PKCE
   login against WorkOS was never exercised — see `DESIGN-oauth-entra-dcr-shim.md` §1 for why
   Path C below exists.
-- **Entra DCR shim** (this branch, 2026-07-22, commit `c08dd8e`): self-hosted replacement
-  for WorkOS — a new `entra-shim/` FastAPI service implements DCR itself and federates
+- **Entra DCR shim** (this branch, commits `c08dd8e` → `09d4d6f`): self-hosted replacement
+  for WorkOS — an `entra-shim/` FastAPI service implements DCR itself and federates
   directly to Entra ID, gated behind `var.entra_dcr_shim_enabled` (mutually exclusive with
-  `workos_issuer`). 60 pytest tests pass (PKCE, opaque tokens, envelope encryption, refresh
-  rotation + reuse detection, a full mocked end-to-end flow). `terraform fmt`/`validate`
-  pass. **Not deploy-verified yet** — no real tenant login, no `terraform apply` run.
-- Related docs: `DESIGN-per-group-tools.md`, `DESIGN-oauth-workos.md`, `WORKOS-SETUP.md`,
-  `DESIGN-oauth-entra-dcr-shim.md`, `ARCHITECTURE.md`.
+  `workos_issuer`). 72 pytest tests pass (PKCE, opaque tokens, envelope encryption, refresh
+  rotation + reuse detection, a full mocked end-to-end flow).
+  ✅ **DEPLOY-VERIFIED against a real tenant, 2026-07-22.** Full chain proven live: DCR →
+  browser SSO → shim consent → opaque token → per-request introspection → per-group 403 →
+  filtered retrieval, with 29 seeded chunks and **zero cross-group leakage**. Nine
+  deploy-only failure modes were found and fixed along the way — the gotchas table below.
+  **This is the path the live stack runs.**
+- Related docs: `IDENTITY-AND-ONBOARDING.md` (user onboarding, tokens, revocation),
+  `DESIGN-oauth-entra-dcr-shim.md`, `DESIGN-per-group-tools.md`, `ARCHITECTURE.md` §7,
+  `DESIGN-oauth-workos.md` + `WORKOS-SETUP.md` (superseded).
 
 Three deploy modes, same code, chosen by which of `workos_issuer` / `entra_dcr_shim_enabled`
 is set (never both):
@@ -43,8 +48,8 @@ Edit `terraform/terraform.tfvars` first — these are still placeholders:
 + the `groups` claim) and send back a decoded staging token so the claim wiring is confirmed.
 Until then, leave `workos_issuer` empty and deploy Path A.
 
-**Path C (Entra DCR shim): code-complete, not yet deploy-verified.** No prerequisite setup
-needed beyond `terraform.tfvars` (below) — unlike Path B, there's no third-party tenant to
+**Path C (Entra DCR shim): verified working end-to-end — use this one.** No prerequisite
+setup beyond `terraform.tfvars` (below); unlike Path B there's no third-party tenant to
 provision first, since the shim IS the authorization server. First apply builds a new
 Docker image, a VNet-integrated Postgres Flexible Server, and two new Entra app
 registrations, so expect a longer-than-usual first `make deploy`.
@@ -165,12 +170,19 @@ Entra, so there's nothing equivalent to `WORKOS-SETUP.md` to do first. Full desi
    one-time consent screen for "Access MCP Weaviate" (expected — §5 of the design doc).
    Nothing to pre-configure; don't be surprised by it.
 
-4. **Assign yourself a role** — Free tier, individual assignment (§9), no P1 needed:
+4. **Assign yourself an App Role** — Free tier, individual assignment (§9), no P1 needed:
    - Portal: Entra ID → Enterprise Applications → `mcpwv-api` → Users and groups → Add →
      your user → pick the `UG1` app role.
    - Or script it for real scale: `entra-shim/scripts/assign_role.py` (needs a separate,
      minimally-privileged Graph app registration with `AppRoleAssignment.ReadWrite.All` —
      not created by Terraform, set up once when you're ready to automate this).
+
+   > ⚠️ **Not the security groups.** `mcpwv-UG1`…`UG4` exist, and `terraform output
+   > security_group_ids` will happily print them, but on this path nothing reads the
+   > `groups` claim — the shim's introspection response carries **App Role values** only.
+   > Adding yourself to the group instead of assigning the role gets you a successful
+   > login and then a **403 with no explanation**. Full detail and every way to assign:
+   > `IDENTITY-AND-ONBOARDING.md`.
 
 5. Register with **no header** — same DCR discovery flow as Path B, but against the shim:
    ```bash

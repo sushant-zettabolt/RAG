@@ -7,9 +7,14 @@ which port. Grounded in `terraform/*.tf` and `terraform.tfvars` (`prefix = "mcpw
 `<sfx>` = `substr(md5(rg.id), 0, 6)` (`main.tf:10`) — a stable per-deployment suffix for
 globally-unique names (ACR, Key Vault, APIM).
 
-> Diagrams show the **default posture**: `private_networking = false`,
-> `enable_front_door = false`, `enable_kv_private_endpoint = false`.
+> §1–6 show the **default posture**: `private_networking = false`,
+> `enable_front_door = false`, `enable_kv_private_endpoint = false`, and
+> `entra_dcr_shim_enabled = false` (hand-minted Entra bearer tokens).
 > Per-group changes from `DESIGN-per-group-tools.md` are marked **[PG]**.
+>
+> **The live deployment runs `entra_dcr_shim_enabled = true`.** That adds a second
+> container app, a Postgres server, and one more Entra app registration — all of it in
+> **§7**, which is the section to read for what is actually deployed.
 
 ---
 
@@ -189,8 +194,10 @@ Two things this makes obvious:
 | `mcpwv-appi` | `monitoring.tf:10` | RG | Telemetry → LAW | ingestion |
 | `mcpwv-budget` | `budget.tf:1` | RG | $300 ceiling, 80/100% alerts | free |
 | `mcpwv-afd` | `frontdoor.tf:1` | RG | ⚠️ stub, count=0 | ~$35/mo if on |
-| `mcpwv-api` | `identity.tf:3` | **Entra** | App reg, `Ingest.Write`, groups claim | free |
-| `mcpwv-UG1..UG4` | `identity.tf:31` | **Entra** | Security groups → `groups` claim | free |
+| `mcpwv-api` | `identity.tf` | **Entra** | App reg, `Ingest.Write`, groups claim | free |
+| `mcpwv-UG1..UG4` | `identity.tf` | **Entra** | Security groups → `groups` claim (**inert under the shim** — §7.3) | free |
+
+Ten more resources exist when `entra_dcr_shim_enabled = true` — see **§7.2**.
 
 ---
 
@@ -251,25 +258,120 @@ change. That is the cheapest possible shape for it, and it's worth telling the l
 
 ---
 
-## 7. What the **WorkOS OAuth** path changes (optional, `feat/mcp-oauth-entra-bridge`)
+## 7. What the **Entra DCR shim** adds — the deployed path
 
-The diagrams above are the **default** (`workos_issuer = ""`): APIM validates an **Entra**
-bearer token the user mints by hand. Set `workos_issuer` and the same code switches to a
-real MCP Authorization flow so the client logs in via browser SSO **once** and refreshes
-silently. See `DESIGN-oauth-workos.md`. **Still no new Azure resources** — it is again a
-policy-and-env change, plus one anonymous metadata operation.
+Sections 1–6 describe `entra_dcr_shim_enabled = false`: APIM validates an **Entra** bearer
+token the user mints by hand. The live deployment sets it **true**, and unlike the per-group
+change in §6, **this one really does add Azure resources** — a second container app and a
+Postgres server, because the shim is a stateful OAuth authorization server, not a policy.
+On the Entra side it adds exactly **one** new app registration (`mcpwv-entra-shim-upstream`);
+`mcpwv-api` already exists on every deploy and merely gains App Roles and a scope.
+
+Why it exists: MCP clients require RFC 7591 **dynamic client registration**; Entra doesn't
+offer it. The shim implements DCR itself, mints throwaway `client_id`s in its own database,
+and multiplexes all of them onto **one** static Entra app registration. Full rationale:
+`DESIGN-oauth-entra-dcr-shim.md`; operational procedure: `IDENTITY-AND-ONBOARDING.md`.
+
+### 7.1 Added topology
+
+```mermaid
+flowchart TB
+    subgraph NET["🌐 Public Internet"]
+        CLI["MCP Client<br/>(Claude Code)"]
+        BR["User's Browser"]
+    end
+
+    subgraph ENTRA["🔑 Entra ID — tenant scope"]
+        UP["App registration<br/><b>mcpwv-entra-shim-upstream</b><br/>ONE static confidential client<br/>redirect_uri = APIM /shim-oauth/callback"]
+        API2["App registration<br/><b>mcpwv-api</b><br/>app_roles: UG1..UG4, Ingest.Write<br/>requested_access_token_version = 2<br/>pre-authorized: Azure CLI"]
+        LOGIN["login.microsoftonline.com<br/>/authorize · /token · JWKS"]
+    end
+
+    subgraph RG["📦 mcpwv-rg"]
+        APIM2["<b>mcpwv-apim-&lt;sfx&gt;</b><br/>+ shim-oauth-api (path 'shim-oauth')<br/>  ops: register/authorize/callback/consent/token<br/>+ shim-admin-api (subscription-gated)<br/>+ /.well-known/oauth-authorization-server/shim-oauth<br/>+ /.well-known/oauth-protected-resource<br/>/mcp/&lt;group&gt;/ now uses pol-group-entra-shim"]
+
+        subgraph VNET2["🔒 mcpwv-vnet"]
+            SHIM["<b>mcpwv-entra-shim</b> — Container App<br/>port <b>8091</b> · 0.5 vCPU / 1Gi<br/>ingress: ip_security_restriction = APIM IPs"]
+            PG["<b>mcpwv-shim-pg-&lt;sfx&gt;</b><br/>Postgres Flexible Server 16<br/>delegated subnet · public access OFF<br/>devices · auth_sessions · shim_auth_codes · audit_log"]
+            DNS["private DNS zone<br/>mcpwv.postgres.database.azure.com"]
+        end
+
+        KV2["<b>mcpwvkv&lt;sfx&gt;</b> — Key Vault<br/>+ upstream-client-secret · introspect-secret<br/>+ admin-secret · <b>KEK</b> · database-url"]
+        SMI["<b>mcpwv-entra-shim-mi</b><br/>AcrPull · KV Secrets User"]
+    end
+
+    CLI -->|"① POST /shim-oauth/register (DCR)<br/>→ synthetic client_id"| APIM2
+    CLI -->|"② /authorize + device PKCE"| APIM2
+    APIM2 --> SHIM
+    SHIM -->|"③ 302, shim's OWN PKCE pair"| LOGIN
+    BR -->|"④ SSO + MFA + Conditional Access"| LOGIN
+    LOGIN -->|"⑤ 302 code → MUST go via APIM<br/>(browser comes from user's IP)"| APIM2
+    SHIM -->|"⑥ code + client_secret + verifier<br/>→ real Entra access + refresh JWT"| LOGIN
+    SHIM -->|"⑦ envelope-encrypt tokens<br/>store hashes only"| PG
+    SHIM -->|"⑧ opaque code → opaque tokens"| CLI
+    APIM2 -.->|"⑨ POST /introspect per request<br/>x-shim-secret · cached seconds"| SHIM
+    SHIM --- DNS
+    DNS --- PG
+    SMI -.->|"resolves secrets"| KV2
+    SHIM -.-> SMI
+    UP --> LOGIN
+    API2 -.->|"audience + roles claim"| LOGIN
+
+    style SHIM fill:#1e3a5f,color:#fff
+    style PG fill:#4a1e5f,color:#fff
+    style APIM2 fill:#1e3a5f,color:#fff
+```
+
+### 7.2 New resources
+
+| Resource | Terraform | What it does |
+|---|---|---|
+| `mcpwv-entra-shim` | `entra_shim.tf` | Container App, port 8091, the authorization server itself |
+| `mcpwv-shim-pg-<sfx>` | `entra_shim.tf` | Postgres Flexible Server 16, **VNet-delegated, `public_network_access_enabled = false`** |
+| private DNS zone + VNet link | `entra_shim.tf` | Resolves the Postgres FQDN inside the VNet |
+| `mcpwv-entra-shim-mi` | `entra_shim.tf` | User-assigned MI: AcrPull + KV Secrets User |
+| `mcpwv-entra-shim-upstream` | `entra_shim.tf` | **Entra** — the one static confidential client, with a password |
+| 5 new Key Vault secrets | `entra_shim.tf` | upstream client secret, introspect secret, admin secret, **KEK**, DB URL |
+| `shim-oauth-api` (5 ops) | `entra_shim.tf` | Public OAuth surface at `/shim-oauth/*` |
+| `shim-admin-api` + product + subscription | `entra_shim.tf` | `revoke-device` / `revoke-user`, subscription-key gated |
+| 2 discovery operations | `entra_shim.tf` | RFC 8414 AS metadata + RFC 9728 protected-resource metadata |
+| App Roles `UG1`…`UG4` | `identity.tf` | Added to the existing `mcpwv-api` app |
+
+### 7.3 What changes on existing boxes
+
+| Box | Change |
+|---|---|
+| `mcpwv-apim-<sfx>` | `/mcp/<group>/` ops swap `pol-group` → **`pol-group-entra-shim`**: **no `validate-jwt` at all**, because the bearer token is opaque. APIM instead calls the shim's `/introspect` via `send-request`, caches the JSON for seconds, 401s on `active: false`, 403s unless `roles` contains this mount's group, and rate-limits on **`sub` from the introspection response** — not the token, which rotates every ~15 min |
+| `mcpwv-mcp` | **`GROUP_MAP` cleared** — the shim forwards App Role *names*, so a GUID map would drop them → silent `[]` |
+| `mcpwv-api` (Entra) | Gains `UG1`…`UG4` App Roles, a delegated `access_as_user` scope, and `requested_access_token_version = 2` |
+| `mcpwv-UG1..UG4` (Entra groups) | **Now inert.** Nothing reads the `groups` claim on this path — see `IDENTITY-AND-ONBOARDING.md` §1 |
+
+### 7.4 The two structural decisions worth naming
+
+- **The client's token is opaque, not a JWT.** A JWT validates offline, which also makes it
+  un-revokable before expiry. Opaque + per-request introspection buys real per-device
+  revocation for one internal HTTP call. This is the single reason the shim needs a database
+  at all — and why edge ⑨ exists in the diagram above.
+- **Anything the user's *browser* is sent to must be publicly routable.** Edge ⑤ goes through
+  APIM, not the container's own FQDN, because the browser arrives from the user's IP and the
+  container ingress allows only APIM's. Pointing it at the container directly produced a live
+  `RBAC: access denied` — see `DEPLOY-AND-TEST.md`'s gotchas table.
+
+---
+
+## 8. What the **WorkOS OAuth** path changes (superseded, kept as fallback)
+
+Set `workos_issuer` instead of `entra_dcr_shim_enabled` and the same code validates a
+third-party IdP's JWT. Unlike §7, this really is **no new Azure resources** — a
+policy-and-env change plus one anonymous metadata operation. Never deploy-verified; the
+shim replaced it. See `DESIGN-oauth-workos.md`, `WORKOS-SETUP.md`.
 
 | Box | Change when `workos_issuer` is set (`local.oauth_enabled`) |
 |---|---|
 | `mcpwv-apim-<sfx>` | Each `/mcp/<group>/` op uses **`pol-group-workos`** instead of `pol-group`: `validate-jwt` trusts **WorkOS** (`${issuer}/.well-known/openid-configuration`, `aud = workos_audience`), a no-token request returns **401 + `WWW-Authenticate: Bearer resource_metadata=…`**, and the 403 check compares the groups claim against the group **NAME** (`UG1`), not an Entra GUID. **One new op:** anonymous `GET /.well-known/oauth-protected-resource` (RFC 9728) pointing the client at WorkOS. |
-| `mcpwv-mcp` | **`GROUP_MAP` is cleared** (`mcp.tf:107`). WorkOS tokens carry names, so a GUID→name map would drop them → silent `[]`. Names now pass through `resolve_groups` unchanged. |
-| Entra | No longer the token issuer the gateway trusts — it is the **SSO + SCIM source** WorkOS federates to. The user still signs in with their corporate account; WorkOS mints the JWT APIM validates. |
-
-Flow: client → 401+`WWW-Authenticate` → `GET /.well-known/oauth-protected-resource` →
-WorkOS DCR/authorize → **Entra SSO login (once)** → WorkOS token → APIM `validate-jwt`
-(WorkOS) → container. Deploy/verify steps: `DEPLOY-AND-TEST.md` Path B; dashboard setup:
-`WORKOS-SETUP.md`. This path is **deploy-verified only** — no local APIM.
+| `mcpwv-mcp` | **`GROUP_MAP` is cleared** (`mcp.tf`). WorkOS tokens carry names, so a GUID→name map would drop them → silent `[]`. Names pass through `resolve_groups` unchanged. |
+| Entra | No longer the token issuer the gateway trusts — it is the **SSO + SCIM source** WorkOS federates to. |
 
 ---
-*Per-group (§1–6) grounded at `feat/per-group-tool-rbac`; the OAuth path (§7) at
-`feat/mcp-oauth-entra-bridge`. Diagrams render on GitHub.*
+*Per-group (§1–6) grounded at `feat/per-group-tool-rbac`; the shim (§7) live-verified against
+a real tenant on 2026-07-22. Diagrams render on GitHub.*

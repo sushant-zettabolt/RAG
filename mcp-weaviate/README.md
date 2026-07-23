@@ -25,14 +25,24 @@ Each group tool also **re-checks membership and fails closed to empty** — defe
 caller who reaches the container directly inside the VNet (bypassing APIM), and the only
 enforcement locally, where there is no APIM. See `DESIGN-per-group-tools.md` §7.2/§7.4.
 
-> **Login has two modes** (same code, chosen by whether `workos_issuer` is set):
-> - **Entra bearer (default):** you mint a token by hand (`az account get-access-token`)
->   and pass it as `Authorization: Bearer …`. APIM validates it against Entra.
-> - **Real OAuth/SSO:** set `workos_issuer` and the MCP client runs the MCP Authorization
->   flow — hits the endpoint, browser SSO to Entra **once** via **WorkOS AuthKit**, then
->   refreshes silently. No token pasting. Everything OAuth is gated on `workos_issuer`
->   (empty = off, deploy byte-identical). See `DESIGN-oauth-workos.md`, `WORKOS-SETUP.md`,
->   and the step-by-step `DEPLOY-AND-TEST.md`.
+> **Login has three modes**, same code, chosen by which of `entra_dcr_shim_enabled` /
+> `workos_issuer` is set (never both — a Terraform precondition rejects it):
+> - **Entra DCR shim — the deployed, live-verified path.** Set
+>   `entra_dcr_shim_enabled = true`. A self-hosted authorization server (`entra-shim/`)
+>   implements RFC 7591 dynamic client registration — which Entra does not offer — and
+>   federates straight to Entra ID. The MCP client discovers the login, the user does
+>   browser SSO **once**, and refresh is silent. No token pasting, no third-party IdP,
+>   and real per-device revocation. See `DESIGN-oauth-entra-dcr-shim.md`,
+>   `IDENTITY-AND-ONBOARDING.md`, and `DEPLOY-AND-TEST.md` Path C.
+> - **Entra bearer (default, `entra_dcr_shim_enabled = false`):** you mint a token by hand
+>   (`az account get-access-token`) and pass it as `Authorization: Bearer …`. APIM
+>   validates it against Entra. Fine for smoke tests; tokens expire in ~60–90 min.
+> - **WorkOS AuthKit (superseded):** set `workos_issuer` for the same OAuth shape via a
+>   third-party IdP. Kept intact as a fallback but never deploy-verified — the shim
+>   replaced it. See `DESIGN-oauth-workos.md`, `WORKOS-SETUP.md`.
+>
+> **Under the shim, access comes from Entra *App Roles*, not group membership** — adding
+> someone to `mcpwv-UG1` grants nothing and fails silently. See `IDENTITY-AND-ONBOARDING.md`.
 
 **REST** — everything that isn't retrieval:
 
@@ -131,11 +141,17 @@ and **every authorized user silently gets zero results** (fail-closed, but broke
 Terraform creates one Entra security group per `security_groups` entry and generates the
 map automatically. To rehearse it locally, set `GROUP_MAP` before `make local-up`.
 
-> **OAuth path clears `GROUP_MAP`.** A WorkOS token carries group **names** (`UG1`), not
-> GUIDs, and APIM forwards those names. With a GUID→name map still set, `resolve_groups`
-> would treat a name as an unmapped key and **drop it → every search returns `[]`**. So
-> when `workos_issuer` is set, terraform sets `GROUP_MAP=""` (names pass through). This is
-> the single most likely silent breakage — see `DESIGN-oauth-workos.md` §6.
+> **The shim and WorkOS paths both clear `GROUP_MAP` — and neither uses groups at all.**
+> Both carry group **names** (`UG1`), not GUIDs: WorkOS via role slugs, the shim via Entra
+> **App Role** values in its introspection response. With a GUID→name map still set,
+> `resolve_groups` would treat a name as an unmapped key and **drop it → every search
+> returns `[]`**. So when either is enabled, terraform sets `GROUP_MAP=""` (names pass
+> through) — `mcp.tf`, `local.oauth_enabled || local.shim_enabled`.
+>
+> Consequence under the shim: the `mcpwv-UG1…UG4` security groups above are **inert**.
+> Nothing reads the `groups` claim; authorization is entirely App-Role-driven. The GUID
+> map matters only on the plain Entra-bearer path. See `IDENTITY-AND-ONBOARDING.md` §1
+> and `DESIGN-oauth-workos.md` §6.
 
 ---
 
@@ -194,6 +210,11 @@ make test                                        # installs tests/requirements.t
   `terraform output -raw apim_gateway_url`. Any test whose required token is
   blank **skips** with a clear reason rather than failing.
 
+> **`active: prod` targets the Entra-bearer path (Path A).** It expects tokens you can
+> paste. On the shim path those tokens are **opaque and browser-minted**, so there is
+> nothing to paste — verification there is the live walkthrough in `DEPLOY-AND-TEST.md`
+> Path C (401 → SSO → consent → 200, and the negative 403 case), not this suite.
+
 Covers the MCP surface (the whole read path): the right group's doc comes back on its
 own mount, cross-group isolation (a `UG1` query aimed at another group's content never
 leaks it, and a mismatched `params.name` finds no handler), the `public` tool ignoring a
@@ -223,19 +244,25 @@ make deploy               # terraform apply -auto-approve — creates everything
   (uses your logged-in `az` session), then deploys the Container App.
 
 ### Manual post-deploy steps
-Terraform creates the groups and the role but deliberately does **not** decide who
-holds them — membership is an Entra operation, not something this service exposes.
+Terraform creates the roles and groups but deliberately does **not** decide who holds
+them — that's an Entra operation, not something this service exposes.
 
-1. **Put users in the security groups.** Terraform creates `${prefix}-UG1` …
-   `${prefix}-UG4` (from `security_groups` in `terraform.tfvars`). Add users in the
-   Entra portal → **Groups**, or via Microsoft Graph / `azuread_group_member`. A user
-   in no group retrieves nothing. Confirm the wiring with:
-   ```bash
-   cd terraform && terraform output security_group_ids   # name => object ID
-   ```
-2. **Assign the `Ingest.Write` app role.** In the Entra portal → **Enterprise
-   applications** → `${prefix}-api` → **Users and groups**, assign `Ingest.Write` to
-   the users or service principals allowed to ingest (or do it via Microsoft Graph).
+Full procedure, every way to do it, and the offboarding half:
+**`IDENTITY-AND-ONBOARDING.md`**. The short version:
+
+1. **Assign each user a group App Role** (`UG1`…`UG4`) on the `${prefix}-api` app:
+   Entra portal → **Enterprise applications** → `${prefix}-api` → **Users and groups** →
+   Add → pick the user → **Select a role**. Or in bulk from a roster CSV with
+   `entra-shim/scripts/assign_role.py`. A user with no role retrieves nothing.
+
+   > ⚠️ **Under the shim (`entra_dcr_shim_enabled = true`), do NOT use the security
+   > groups for this.** Adding someone to `${prefix}-UG1` grants nothing and fails
+   > *silently* — they sign in fine and get a 403. Only App Role assignment works.
+   > The `security_group_ids` output applies to the plain Entra-bearer path only.
+
+2. **Assign the `Ingest.Write` app role** the same way, to whoever may ingest — it is a
+   separate assignment from the group roles, needed for seeding (`DEPLOY-AND-TEST.md`
+   Path C step 7).
 3. **Retrieve secrets when needed:**
    ```bash
    cd terraform
@@ -323,7 +350,27 @@ mcp-weaviate/
 │   └── app/  main.py        # mounts /mcp/<group>/ + /mcp/public/, serves REST /ingest + /health
 │              mcp_server.py # build_servers(): one single-tool MCP server per group + public
 │              auth.py       # X-Auth-Groups -> group names (GROUP_MAP)
+│              topics.py     # ONE source for seeded chunks AND tool descriptions
 │              embedding.py  # jina | fake providers, startup validation
+├── entra-shim/              # the self-hosted OAuth authorization server (Path C)
+│   ├── app/  main.py        # /register /authorize /callback /consent /token /introspect /admin
+│   │          pkce.py tokens.py crypto.py rotation.py redirect_uri.py   # security primitives
+│   │          entra_client.py db.py                # upstream Entra leg; device registry
+│   ├── scripts/             # assign_role.py (roster -> App Roles), revoke_user.py
+│   └── tests/               # 72 tests: PKCE, envelope crypto, refresh rotation, e2e
 └── terraform/               # Azure IaC; terraform.tfvars = single Azure config
-                             # oauth.tf + pol-group-workos = optional WorkOS OAuth (workos_issuer)
+                             # entra_shim.tf + pol-group-entra-shim = the shim (Path C)
+                             # oauth.tf   + pol-group-workos      = WorkOS, superseded
 ```
+
+## Docs
+
+| File | What it covers |
+|---|---|
+| `IDENTITY-AND-ONBOARDING.md` | Creating users, granting access, what stores what, every token in the flow |
+| `DEPLOY-AND-TEST.md` | Step-by-step deploy + test for all three paths, plus the live-hit gotchas table |
+| `DESIGN-oauth-entra-dcr-shim.md` | Why the shim exists and how it's built |
+| `DESIGN-per-group-tools.md` | Why the group lives in the URL path |
+| `ARCHITECTURE.md` | Azure resource topology, request paths, findings |
+| `LEARNING-MAP.md` | What this project teaches, and what it deliberately doesn't |
+| `DESIGN-oauth-workos.md`, `WORKOS-SETUP.md` | The superseded WorkOS path, kept as a fallback |
